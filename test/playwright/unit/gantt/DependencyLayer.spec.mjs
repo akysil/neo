@@ -263,3 +263,258 @@ test('uses insetInlineStart for axisLeft and honors negative RTL scrollLeft offs
         layer.destroy(); links.destroy(); store.destroy(); axis.destroy()
     }
 });
+
+test('a link with lag projects an escaped label before its arrowhead, through the labels; a link without lag projects none', () => {
+    const day  = 86_400_000,
+          date = x => new Date(epoch + x * day),
+          task = (id, from, to) => ({id, title: id, isLeaf: true, collapsed: false, parentId: null, startDate: date(from), endDate: date(to)});
+    const store = Neo.create(TaskStore, {data: [task('a', 1, 3), task('b', 5, 7), task('c', 7, 9), task('d', 2, 4)]});
+    const links = Neo.create(DependencyStore, {data: [
+        {id: 'ab', fromId: 'a', toId: 'b', type: 'FS', lag: 2, lagUnit: 'day'},
+        {id: 'bc', fromId: 'b', toId: 'c', type: 'FS', lag: 0, lagUnit: 'day'},
+        {id: 'cd', fromId: 'c', toId: 'd', type: 'FF', lag: -90, lagUnit: 'minute'}
+    ]});
+    // 100 px per day
+    const axis  = Neo.create(TimeAxis, {start: date(0), end: date(12), pxPerMinute: 100 / 1440});
+    const layer = Neo.create(DependencyLayer, {appName, taskStore: store, dependencyStore: links, rowHeight: 40,
+        timeAxis: axis, viewportWidth: 1200});
+
+    try {
+        const [ab, bc, cd] = layer.project();
+        // The finish-to-start arrow arrives at b's start (x 500, row 1 centre y 60) from the inline start
+        expect(ab.lagLabel).toEqual({text: '+2d', insetInlineEnd: 1200 - 500 + 12, top: 60});
+        expect(bc.lagLabel).toBeNull();
+        // A finish link arrives at d's finish (x 400) from the inline end
+        expect(cd.lagLabel).toEqual({text: '-90m', insetInlineStart: 412, top: 140});
+        expect(layer.vdom.html.match(/neo-gantt-dependency-lag/g)).toHaveLength(2);
+        expect(layer.vdom.html).toContain('style="inset-inline-end:712px;top:60px" data-dependency-lag="ab">+2d</div>');
+        expect(layer.vdom.html).not.toContain('data-dependency-lag="bc"');
+        // Only the arrow names its link in data-dependency-id
+        expect(layer.vdom.html.match(/data-dependency-id="ab"/g)).toHaveLength(1);
+
+        layer.labels = {...layer.labels, lagDay: '<b>{lag} days</b>'};
+        expect(layer.arrows[0].lagLabel.text).toBe('<b>+2 days</b>');
+        expect(layer.vdom.html).toContain('>&lt;b&gt;+2 days&lt;/b&gt;</div>');
+        expect(layer.formatLag(4, 'hours')).toBe('+4h');
+        expect(layer.formatLag(0, 'day')).toBe('');
+        // Shown as scheduled, unrounded: a thousandth of a day still delays the successor
+        expect(layer.formatLag(0.001, 'day')).toBe('<b>+0.001 days</b>');
+        expect(layer.formatLag(-1.005, 'hour')).toBe('-1.005h');
+        // A second lagged link into b arrives at the same point: its label stacks above the first one
+        links.add({id: 'db', fromId: 'd', toId: 'b', type: 'FS', lag: 1, lagUnit: 'day'});
+        expect(layer.project().map(({lagLabel}) => lagLabel?.top)).toEqual([60, undefined, 140, 48])
+    } finally {
+        layer.destroy(); links.destroy(); store.destroy(); axis.destroy()
+    }
+});
+
+test('each link lies on a transparent hit path, and its selection survives a re-projection', () => {
+    const date  = x => new Date(epoch + x * 60_000);
+    const task  = (id, from, to) => ({id, title: id, isLeaf: true, collapsed: false, parentId: null, startDate: date(from), endDate: date(to)});
+    const store = Neo.create(TaskStore, {data: [task('a', 10, 20), task('b', 60, 80), task('c', 100, 120)]});
+    const links = Neo.create(DependencyStore, {data: [{id: 'ab', fromId: 'a', toId: 'b', type: 'FS'}, {id: 'bc', fromId: 'b', toId: 'c', type: 'FS'}]});
+    const axis  = Neo.create(TimeAxis, {start: date(0), end: date(4000), pxPerMinute: 1});
+    const layer = Neo.create(DependencyLayer, {appName, taskStore: store, dependencyStore: links, timeAxis: axis,
+        bufferPx: 0, dependencyCreation: true, viewportWidth: 400});
+    const hits = () => [...layer.vdom.html.matchAll(/<path id="[^"]+__hit__[^"]+" class="([^"]+)" d="([^"]+)" role="img" aria-label="([^"]+)" data-dependency-hit="([^"]+)">/g)]
+        .map(([, cls, d, name, id]) => ({cls, d, id, name}));
+
+    try {
+        const arrows = layer.project();
+        // Each hit path follows its arrow, less the stretch at the source's finish, where the bar's terminal stands
+        expect(hits().map(({cls, id, name}) => ({cls, id, name}))).toEqual(arrows.map(({data}) => ({cls: 'neo-gantt-dependency-hit',
+            id: `string:${data.dependencyId}`, name: `Link from ${data.fromId} to ${data.toId}`})));
+        // a's arrow runs 20 px from its finish (x 20, y 24), then down: its hit path starts 11 px below the finish
+        expect(arrows[0].d).toBe('M 20 24 L 40 24 L 40 72 L 60 72');
+        expect(hits()[0].d).toBe('M 40 35 L 40 72 L 60 72');
+        // Without link creation no bar has a terminal: the hit path follows the whole route
+        layer.dependencyCreation = false;
+        expect(hits()[0].d).toBe('M 20 24 L 40 24 L 40 72 L 60 72');
+        layer.dependencyCreation = true;
+        // Each hit path has its own node id
+        expect(layer.vdom.html).toContain(`id="${layer.id}__hit__string:ab"`);
+
+        layer.selectedDependencyIds = ['bc'];
+        expect(layer.arrows.map(({data}) => data.selected)).toEqual([undefined, 'true']);
+        expect(hits()[1].cls).toBe('neo-gantt-dependency-hit neo-selected');
+        expect(layer.vdom.html).toContain('data-type="FS" data-selected="true"');
+
+        // A scroll beyond the projected window re-projects from the stores: the link stays selected
+        layer.scrollLeft = 2000;
+        layer.scrollLeft = 0;
+        expect(layer.arrows[1].data.selected).toBe('true');
+        expect(hits()[1].cls).toBe('neo-gantt-dependency-hit neo-selected');
+
+        layer.selectedDependencyIds = [];
+        expect(layer.vdom.html).not.toContain('selected')
+    } finally {
+        layer.destroy(); links.destroy(); store.destroy(); axis.destroy()
+    }
+});
+
+test('a selection keeps the type of its key: the link keyed 7 and the one keyed "7" are told apart', () => {
+    const date         = x => new Date(epoch + x * 60_000);
+    const task         = (id, from, to) => ({id, title: id, isLeaf: true, collapsed: false, parentId: null, startDate: date(from), endDate: date(to)});
+    const store        = Neo.create(TaskStore, {data: [task('a', 10, 20), task('b', 60, 80)]});
+    const links        = Neo.create(DependencyStore, {data: [{id: 7, fromId: 'a', toId: 'b', type: 'FS'}, {id: '7', fromId: 'a', toId: 'b', type: 'SS'}]});
+    const axis         = Neo.create(TimeAxis, {start: date(0), end: date(400), pxPerMinute: 1});
+    const layer        = Neo.create(DependencyLayer, {appName, taskStore: store, dependencyStore: links, timeAxis: axis, viewportWidth: 400});
+    const selectedHits = () => [...layer.vdom.html.matchAll(/class="neo-gantt-dependency-hit neo-selected"[^>]* data-dependency-hit="([^"]+)"/g)].map(([, id]) => id);
+
+    try {
+        layer.project();
+        expect(layer.vdom.html).toContain('data-dependency-hit="number:7"');
+        expect(layer.vdom.html).toContain('data-dependency-hit="string:7"');
+
+        layer.selectedDependencyIds = [7];
+        expect(selectedHits()).toEqual(['number:7']);
+        expect(layer.arrows.map(({data}) => `${data.type}:${data.selected}`)).toEqual(['FS:true', 'SS:undefined']);
+
+        layer.selectedDependencyIds = ['7'];
+        expect(selectedHits()).toEqual(['string:7'])
+    } finally {
+        layer.destroy(); links.destroy(); store.destroy(); axis.destroy()
+    }
+});
+
+test('a lag label stands beside the last run of a link that drops onto or rises to its adjacent target', () => {
+    const day  = 86_400_000,
+          date = x => new Date(epoch + x * day),
+          task = (id, from, to) => ({id, title: id, isLeaf: true, collapsed: false, parentId: null, startDate: date(from), endDate: date(to)});
+    // b starts where a and c finish, in the rows above and below it
+    const store = Neo.create(TaskStore, {data: [task('a', 1, 3), task('b', 3, 5), task('c', 1, 3)]});
+    const links = Neo.create(DependencyStore, {data: [
+        {id: 'ab', fromId: 'a', toId: 'b', type: 'FS', lag: 2, lagUnit: 'day'},
+        {id: 'cb', fromId: 'c', toId: 'b', type: 'FS', lag: 1, lagUnit: 'hour'}
+    ]});
+    const axis  = Neo.create(TimeAxis, {start: date(0), end: date(12), pxPerMinute: 100 / 1440});
+    const layer = Neo.create(DependencyLayer, {appName, taskStore: store, dependencyStore: links, rowHeight: 40,
+        timeAxis: axis, viewportWidth: 1200});
+
+    try {
+        const [ab, cb] = layer.project();
+        // Each route turns down or up at x 312 and ends at b's top (60 - 14.4) or bottom (60 + 14.4)
+        expect(ab.d.endsWith('L 312 45.6')).toBe(true);
+        expect(cb.d.endsWith('L 312 74.4')).toBe(true);
+        // On the inline-start side of that run, 4 px from it: above the tip for a, below it for c
+        expect(ab.lagLabel).toEqual({text: '+2d', insetInlineEnd: 1200 - 312 + 4, top: 45.6});
+        expect(cb.lagLabel).toEqual({text: '+1h', insetInlineEnd: 1200 - 312 + 4, top: 74.4, below: true});
+        expect(layer.vdom.html).toContain('class="neo-gantt-dependency-lag neo-below" style="inset-inline-end:892px;top:74.4px"')
+    } finally {
+        layer.destroy(); links.destroy(); store.destroy(); axis.destroy()
+    }
+});
+
+test('clipPathD leaves out the stretches of a route inside its boxes, through a rounded corner, at either end or between', () => {
+    const box = (x0, y0, x1, y1) => ({x0, y0, x1, y1});
+    expect(DependencyLayer.clipPathD('M 0 0 L 10 0 L 10 40', [box(-5, -5, 20, 18)])).toBe('M 10 18 L 10 40');
+    expect(DependencyLayer.clipPathD('M 0 0 L 10 0 L 10 40', [box(5, 30, 15, 50)])).toBe('M 0 0 L 10 0 L 10 30');
+    expect(DependencyLayer.clipPathD('M 0 0 L 6 0 Q 10 0 10 4 L 10 30', [box(-5, -5, 8, 2)])).toBe('M 8 0 L 10 0 L 10 4 L 10 30');
+    // A box in the middle splits the route in two
+    expect(DependencyLayer.clipPathD('M 0 0 L 40 0', [box(10, -5, 20, 5)])).toBe('M 0 0 L 10 0 M 20 0 L 40 0');
+    expect(DependencyLayer.clipPathD('M 0 0 L 20 0', [box(-6, -11, 20, 11)])).toBeNull()
+});
+
+/**
+ * @summary Samples the runs of an `M`/`L` path and returns the samples inside any of the boxes.
+ * @param {String}   d
+ * @param {Object[]} boxes
+ * @returns {Number[][]}
+ */
+function samplesInside(d, boxes) {
+    const found = [];
+    for (const run of d.split('M').filter(Boolean)) {
+        const points = run.split('L').map(pair => pair.trim().split(' ').map(Number));
+        for (let n = 1; n < points.length; n++) {
+            for (let t = 0; t <= 1; t += 0.05) {
+                const x = points[n - 1][0] + (points[n][0] - points[n - 1][0]) * t,
+                      y = points[n - 1][1] + (points[n][1] - points[n - 1][1]) * t;
+                if (boxes.some(({x0, x1, y0, y1}) => x > x0 + 0.01 && x < x1 - 0.01 && y > y0 + 0.01 && y < y1 - 0.01)) found.push([x, y])
+            }
+        }
+    }
+    return found
+}
+
+// Each finish terminal's box, from its finish 6 px before to 20 px beyond and 11 px above and below its row centre
+const terminalBox = ([x, y]) => ({x0: x - 6, x1: x + 20, y0: y - 11, y1: y + 11});
+
+test('a compact link beside a finish terminal keeps a hit path outside it, and the whole route without link creation', () => {
+    const day  = 86_400_000,
+          date = x => new Date(epoch + x * day),
+          task = (id, from, to) => ({id, title: id, isLeaf: true, collapsed: false, parentId: null, startDate: date(from), endDate: date(to)});
+    // b starts where a finishes, in the next row; c is far off
+    const store = Neo.create(TaskStore, {data: [task('a', 1, 3), task('b', 3, 5), task('c', 8, 9)]});
+    const links = Neo.create(DependencyStore, {data: [{id: 'ab', fromId: 'a', toId: 'b', type: 'FS'}, {id: 'ac', fromId: 'a', toId: 'c', type: 'FF'}]});
+    const axis  = Neo.create(TimeAxis, {start: date(0), end: date(12), pxPerMinute: 100 / 1440});
+    const layer = Neo.create(DependencyLayer, {appName, taskStore: store, dependencyStore: links, rowHeight: 20,
+        dependencyCreation: true, timeAxis: axis, viewportWidth: 1200});
+    const boxes = [[300, 10], [500, 30], [900, 50]].map(terminalBox);
+
+    try {
+        let [ab, ac] = layer.project();
+        // The adjacent link turns down inside a's terminal box: its hit path is the stretch below the box, down to
+        // the arrowhead at b's top
+        expect(ab.d.startsWith('M 300 10')).toBe(true);
+        expect(ab.hit.d).toMatch(/^M 312 21 L 312 [\d.]+$/);
+        expect(ab.hit.d.endsWith(ab.d.split(' ').slice(-2).join(' '))).toBe(true);
+        expect(layer.vdom.html).toContain('data-dependency-hit="string:ab"');
+        expect(samplesInside(ab.hit.d, boxes)).toEqual([]);
+        // The finish-to-finish link keeps a hit path between the terminals, none of it in their boxes
+        expect(samplesInside(ac.hit.d, boxes)).toEqual([]);
+
+        // A chart that offers no link creation draws no terminals: the hit paths follow the whole routes
+        layer.dependencyCreation = false;
+        [ab] = layer.arrows;
+        expect(ab.hit.d.startsWith('M 300 10')).toBe(true);
+        // Nor where creation rejects a task: only c may start links here
+        layer.dependencyCreation = from => from.id === 'c';
+        [ab] = layer.arrows;
+        expect(ab.hit.d.startsWith('M 300 10')).toBe(true)
+    } finally {
+        layer.destroy(); links.destroy(); store.destroy(); axis.destroy()
+    }
+});
+
+test('a hit path leaves out the finish terminal of a task in a row it crosses', () => {
+    const date = x => new Date(epoch + x * 60_000);
+    const task = (id, from, to) => ({id, title: id, isLeaf: true, collapsed: false, parentId: null, startDate: date(from), endDate: date(to)});
+    // m, between a and b, finishes where a's link turns down
+    const store = Neo.create(TaskStore, {data: [task('a', 10, 20), task('m', 30, 40), task('b', 60, 80)]});
+    const links = Neo.create(DependencyStore, {data: [{id: 'ab', fromId: 'a', toId: 'b', type: 'FS'}]});
+    const axis  = Neo.create(TimeAxis, {start: date(0), end: date(400), pxPerMinute: 1});
+    const layer = Neo.create(DependencyLayer, {appName, taskStore: store, dependencyStore: links, timeAxis: axis,
+        dependencyCreation: true, viewportWidth: 400});
+
+    try {
+        let [ab] = layer.project();
+        expect(ab.d).toBe('M 20 24 L 40 24 L 40 120 L 60 120');
+        // Two stretches: below a's terminal down to m's, and below m's to b
+        expect(ab.hit.d).toBe('M 40 35 L 40 61 M 40 83 L 40 120 L 60 120');
+        expect(samplesInside(ab.hit.d, [[20, 24], [40, 72], [80, 120]].map(terminalBox))).toEqual([]);
+
+        // Where only a may start links, m has no terminal to leave out
+        layer.dependencyCreation = from => from.id === 'a';
+        [ab] = layer.arrows;
+        expect(ab.hit.d).toBe('M 40 35 L 40 120 L 60 120')
+    } finally {
+        layer.destroy(); links.destroy(); store.destroy(); axis.destroy()
+    }
+});
+
+test('a task title reading like a placeholder stays as written in the link name', () => {
+    const date  = x => new Date(epoch + x * 60_000);
+    const store = Neo.create(TaskStore, {data: [
+        {id: 'a', title: 'A {to}', isLeaf: true, collapsed: false, parentId: null, startDate: date(10), endDate: date(20)},
+        {id: 'b', title: 'B {from}', isLeaf: true, collapsed: false, parentId: null, startDate: date(60), endDate: date(80)}
+    ]});
+    const links = Neo.create(DependencyStore, {data: [{id: 'ab', fromId: 'a', toId: 'b', type: 'FS'}]});
+    const axis  = Neo.create(TimeAxis, {start: date(0), end: date(400), pxPerMinute: 1});
+    const layer = Neo.create(DependencyLayer, {appName, taskStore: store, dependencyStore: links, timeAxis: axis, viewportWidth: 400});
+
+    try {
+        expect(layer.project()[0].hit.name).toBe('Link from A {to} to B {from}')
+    } finally {
+        layer.destroy(); links.destroy(); store.destroy(); axis.destroy()
+    }
+});
