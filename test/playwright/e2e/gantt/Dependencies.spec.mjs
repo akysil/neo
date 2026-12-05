@@ -122,6 +122,103 @@ for (const theme of ['neo-theme-neo-light', 'neo-theme-neo-dark', 'neo-theme-lig
     })
 }
 
+/**
+ * @summary Reads whether the chart's dependency store holds a link, in the App Worker.
+ * @param {Object} page
+ * @param {String} id
+ * @returns {Promise<Boolean>}
+ */
+async function storeHasLink(page, id) {
+    await expect.poll(() => page.workers().some(worker => worker.url().includes('worker/App'))).toBe(true);
+    return page.workers().find(worker => worker.url().includes('worker/App')).evaluate(id => {
+        const gantt = [...globalThis.Neo.manager.Instance.items.values()].find(item => item.ntype === 'gantt');
+        return Boolean(gantt.dependencyStore.get(id))
+    }, id)
+}
+
+test('lag is drawn as a label before the arrowhead of each link that has it', async ({page}) => {
+    await openPlan(page);
+    const labels = page.locator('.neo-gantt-dependency-lag');
+
+    await expect(labels).toHaveCount(3);
+    expect(Object.fromEntries(await labels.evaluateAll(nodes => nodes.map(node => [node.dataset.dependencyLag, node.textContent]))))
+        .toEqual({'bugs-submit': '+1d', 'landing-golive': '+2d', 'submit-golive': '+1d'});
+
+    // Above the arrow's last run, ending one stub before the start of go-live
+    const label  = await page.locator('[data-dependency-lag="landing-golive"]').boundingBox(),
+          golive = await bar(page, 'golive').boundingBox();
+    expect(Math.abs(label.x + label.width - (golive.x - 12))).toBeLessThanOrEqual(1);
+    expect(label.y + label.height).toBeLessThanOrEqual(golive.y + golive.height / 2)
+});
+
+test('a link takes the pointer on a band wider than its stroke, stays selected while the chart scrolls, and Delete removes it', async ({page}) => {
+    // Narrow enough that a scroll leaves the layer's projected window (the viewport plus 400 px on each side)
+    await page.setViewportSize({width: 700, height: 800});
+    await openPlan(page);
+    const id     = 'submit-golive',
+          arrow  = page.locator(`.neo-gantt-dependency-arrow[data-dependency-id="${id}"]`),
+          hit    = page.locator(`[data-dependency-hit="${id}"]`),
+          scroll = left => page.evaluate(left => { document.querySelector('.neo-grid-horizontal-scrollbar').scrollLeft = left }, left);
+
+    await scroll(10_000);
+    await expect.poll(() => bar(page, 'golive').evaluate(node => node.getBoundingClientRect().right <= innerWidth)).toBe(true);
+
+    expect(await arrow.evaluate(node => getComputedStyle(node).strokeWidth)).toBe('1.75px');
+    expect(parseFloat(await hit.evaluate(node => getComputedStyle(node).strokeWidth))).toBeGreaterThanOrEqual(8);
+
+    // A point 3.5 px beside the route, 20 px after its start (its end it shares with the link from the landing page):
+    // outside the stroke, inside the hit band
+    const point = await hit.evaluate(path => {
+        const matrix = path.getScreenCTM(), at = 20,
+              a      = path.getPointAtLength(at).matrixTransform(matrix), b = path.getPointAtLength(at + 1).matrixTransform(matrix),
+              length = Math.hypot(b.x - a.x, b.y - a.y);
+        return {x: a.x - (b.y - a.y) / length * 3.5, y: a.y + (b.x - a.x) / length * 3.5}
+    });
+    // The grid takes the pointer from its rows' content until a scroll settles: move until the band is hovered
+    let nudge = 0;
+    await expect.poll(async () => {
+        nudge = 0.5 - nudge;
+        await page.mouse.move(point.x, point.y + nudge);
+        return hit.evaluate(node => node.matches(':hover') && getComputedStyle(node).stroke !== 'rgba(0, 0, 0, 0)')
+    }).toBe(true);
+    await page.mouse.click(point.x, point.y);
+    await expect(arrow).toHaveAttribute('data-selected', 'true');
+    await expect(arrow).toHaveClass(/neo-gantt-dependency-arrow-selected/);
+    await expect(page.locator('[data-selected="true"]')).toHaveCount(1);
+
+    // Scroll out of the projected window and back: the layer redraws its links from the stores
+    await arrow.evaluate(node => { node.dataset.before = 'true' });
+    await scroll(0);
+    await expect(page.locator('[data-before="true"]')).toHaveCount(0);
+    await scroll(10_000);
+    await expect(arrow).toBeVisible();
+    await expect(arrow).toHaveAttribute('data-selected', 'true');
+
+    await page.keyboard.press('Delete');
+    await expect(arrow).toHaveCount(0);
+    await expect(page.locator('[data-dependency-id="landing-golive"]')).toBeVisible();
+    expect(await storeHasLink(page, id)).toBe(false);
+    expect(await storeHasLink(page, 'landing-golive')).toBe(true)
+});
+
+test('Escape and a click beside the links clear the selection, and Delete then removes nothing', async ({page}) => {
+    await openPlan(page);
+    const arrow = page.locator('[data-dependency-id="bugs-submit"]'),
+          hit   = page.locator('[data-dependency-hit="bugs-submit"]');
+
+    await hit.click();
+    await expect(arrow).toHaveAttribute('data-selected', 'true');
+    await page.keyboard.press('Escape');
+    await expect(page.locator('[data-selected="true"]')).toHaveCount(0);
+
+    await hit.click();
+    await expect(arrow).toHaveAttribute('data-selected', 'true');
+    await bar(page, 'press').click();
+    await expect(page.locator('[data-selected="true"]')).toHaveCount(0);
+    await page.keyboard.press('Delete');
+    expect(await links(page)).toEqual(SEED)
+});
+
 test('a keyboard user links two tasks with L on each, and Reset restores the starting plan', async ({page}) => {
     await openPlan(page);
 

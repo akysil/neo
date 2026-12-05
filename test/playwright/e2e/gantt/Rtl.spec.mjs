@@ -220,6 +220,44 @@ test.describe('RTL support for Timeline, Gantt & Scheduler', () => {
         await expect(page.locator('[data-from-id="translate"][data-to-id="emails"][data-type="FS"]')).toHaveCount(1)
     });
 
+    test('Gantt dependencies: lag labels read left to right and sit before the arrowheads of their mirrored routes', async ({page}) => {
+        await enableRtl(page);
+        await page.goto('/examples/gantt/dependencies/index.html');
+
+        await expect(page.locator('.neo-gantt-dependency-lag')).toHaveCount(3, {timeout: 30000});
+        await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+        const labels = await page.evaluate(() => [...document.querySelectorAll('.neo-gantt-dependency-lag')].map(label => {
+            const arrow  = document.querySelector(`[data-dependency-id="${label.dataset.dependencyLag}"]`),
+                  matrix = arrow.getScreenCTM(),
+                  end    = arrow.getPointAtLength(arrow.getTotalLength()).matrixTransform(matrix),
+                  box    = label.getBoundingClientRect();
+            let mirrored = false;
+            for (let node = label; node; node = node.parentElement) {
+                if (new DOMMatrix(getComputedStyle(node).transform).a < 0) mirrored = true
+            }
+            // The order the glyphs are drawn in, left to right, as a reader sees them
+            const text   = label.firstChild,
+                  glyphs = [...text.data].map((char, i) => {
+                      const range = document.createRange();
+                      range.setStart(text, i);
+                      range.setEnd(text, i + 1);
+                      return {char, x: range.getBoundingClientRect().left}
+                  }).sort((a, b) => a.x - b.x).map(({char}) => char).join('');
+            return {id: label.dataset.dependencyLag, text: label.textContent, glyphs, mirrored, left: box.left, bottom: box.bottom, endX: end.x, endY: end.y}
+        }));
+
+        expect(labels.map(({id, text}) => `${id}:${text}`).sort()).toEqual(['bugs-submit:+1d', 'landing-golive:+2d', 'submit-golive:+1d']);
+        for (const label of labels) {
+            // Not inside the mirrored SVG, and on the inline-start side of the arrowhead, which is its right in RTL
+            expect(label.mirrored, label.id).toBe(false);
+            // On a right-to-left page the sign stays in front: `+1d`, never `1d+`
+            expect(label.glyphs, label.id).toBe(label.text);
+            expect(Math.abs(label.left - (label.endX + 12)), label.id).toBeLessThanOrEqual(1);
+            expect(label.bottom, label.id).toBeLessThanOrEqual(label.endY)
+        }
+    });
+
     test('Scheduler dragAndResize: drag, start/end edge resize, and keyboard ArrowLeft/ArrowRight mirror cleanly in RTL', async ({page}) => {
         await enableRtl(page);
         await page.goto('/examples/scheduler/dragAndResize/index.html');

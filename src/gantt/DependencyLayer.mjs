@@ -5,8 +5,10 @@ import RecordFactory   from '../data/RecordFactory.mjs';
 import StringUtil      from '../util/String.mjs';
 import TaskStore       from './TaskStore.mjs';
 import TimeAxis        from '../timeline/TimeAxis.mjs';
+import {isDescriptor}  from '../core/ConfigSymbols.mjs';
 
-const ARROW_STUB_PX = 12;
+const ARROW_STUB_PX = 12,
+      LAG_STACK_PX  = 12;
 
 /**
  * @summary Single SVG dependency-arrow overlay (`Neo.gantt.DependencyLayer`) for `Neo.gantt.Container`.
@@ -16,7 +18,10 @@ const ARROW_STUB_PX = 12;
  * window `[left - bufferPx, left + viewportWidth + bufferPx]`, `left` being `max(0, scrollLeft - axisLeft)`, are
  * projected into `<path class="neo-gantt-dependency-arrow">` descriptors.
  *
- * The layer replaces the visible arrows and their marker definitions together as one SVG fragment.
+ * The layer replaces the visible arrows and their marker definitions together as one SVG fragment. Each arrow lies
+ * on a wider transparent hit path (`.neo-gantt-dependency-hit`) that takes the pointer, and a link with a non-zero
+ * `lag` gets an HTML label (`.neo-gantt-dependency-lag`) before its arrowhead. The label stays outside the SVG, so
+ * it still reads correctly where the SVG mirrors in RTL.
  * It escapes record-derived attributes and skips the DOM update when the fragment and its bounds are unchanged.
  *
  * An input that changes re-projects the arrows at once; a `set()` of several inputs projects once, after the last
@@ -81,6 +86,20 @@ class DependencyLayer extends Component {
          */
         highlightedDependencyIds_: [],
         /**
+         * Lag label texts, merged shallowly. `{lag}` is replaced with the signed lag, for example `+2`.
+         * @member {Object} labels_={lagDay:'{lag}d',lagHour:'{lag}h',lagMinute:'{lag}m'}
+         * @reactive
+         */
+        labels_: {
+            [isDescriptor]: true,
+            merge         : 'shallow',
+            value         : {
+                lagDay   : '{lag}d',
+                lagHour  : '{lag}h',
+                lagMinute: '{lag}m'
+            }
+        },
+        /**
          * Row height in pixels matching the owning `Neo.gantt.Container`.
          * @member {Number} rowHeight_=48
          * @reactive
@@ -92,6 +111,13 @@ class DependencyLayer extends Component {
          * @reactive
          */
         scrollLeft_: 0,
+        /**
+         * Array of dependency edge keys drawn as selected (`.neo-gantt-dependency-arrow-selected`,
+         * `data-selected="true"`). A config, so the selection survives every re-projection.
+         * @member {Array<String|Number>} selectedDependencyIds_=[]
+         * @reactive
+         */
+        selectedDependencyIds_: [],
         /**
          * Field name on task records holding the start date.
          * @member {String} startDateField_='startDate'
@@ -196,6 +222,12 @@ class DependencyLayer extends Component {
      * @private
      */
     #routes = []
+    /**
+     * Normalized string set of `selectedDependencyIds` for $O(1)$ lookup during SVG arrow projection.
+     * @member {Set<String>} #selectedDependencySet
+     * @private
+     */
+    #selectedDependencySet = new Set()
 
     /**
      * @summary Constructs the layer and projects its first arrows.
@@ -272,6 +304,16 @@ class DependencyLayer extends Component {
     }
 
     /**
+     * @summary Re-projects the arrows with the new lag label texts.
+     * @param {Object} value
+     * @param {Object} oldValue
+     * @protected
+     */
+    afterSetLabels(value, oldValue) {
+        this.onInputChange(oldValue)
+    }
+
+    /**
      * @summary Re-projects the arrows at the new row height.
      * @param {Number} value
      * @param {Number} oldValue
@@ -292,6 +334,20 @@ class DependencyLayer extends Component {
         if (oldValue !== undefined && this.isConstructed && this.needsReprojection(value, this.viewportWidth)) {
             this.onInputChange(oldValue)
         }
+    }
+
+    /**
+     * @summary Updates `#selectedDependencySet` and re-projects arrows when `selectedDependencyIds` changes.
+     * @param {Array<String|Number>|null} value
+     * @param {Array<String|Number>|null} oldValue
+     * @protected
+     */
+    afterSetSelectedDependencyIds(value, oldValue) {
+        this.#selectedDependencySet = new Set(
+            Array.isArray(value) ? value.map(id => String(id)) : []
+        );
+
+        this.onInputChange(oldValue)
     }
 
     /**
@@ -451,6 +507,28 @@ class DependencyLayer extends Component {
         for (let input of new Set(inputs)) {
             if (input && this.#ownedInputs.has(input) && !input.isDestroyed) input.destroy()
         }
+    }
+
+    /**
+     * @summary Formats a link's lag for its label through {@link #labels}, for example `+2d`. Units follow
+     * {@link Neo.gantt.Cascade#convertLagToMs}: `day(s)`, `hour(s)`, anything else minutes.
+     * @param {Number} lag                The signed lag
+     * @param {String} [lagUnit='minute'] The lag's unit
+     * @returns {String} The label text, empty without lag
+     */
+    formatLag(lag, lagUnit='minute') {
+        let value = Number(lag),
+            size  = Math.round(Math.abs(value) * 100) / 100;
+
+        // A lag that rounds to zero would read `+0d`
+        if (!size || !Number.isFinite(size)) {
+            return ''
+        }
+
+        let unit = String(lagUnit || 'minute').toLowerCase(),
+            key  = unit === 'day' || unit === 'days' ? 'lagDay' : unit === 'hour' || unit === 'hours' ? 'lagHour' : 'lagMinute';
+
+        return String(this.labels?.[key] ?? '{lag}').replace('{lag}', `${value > 0 ? '+' : '-'}${size}`)
     }
 
     /**
@@ -627,9 +705,10 @@ class DependencyLayer extends Component {
             }
 
             paths.push({
-                entry, fromMilestone, key: String(edge.id ?? `${fromId}-${toId}-${i}`), fromId, toId, type, x1, x2,
-                y1: fromIndex * rowHeight + rowHeight / 2,
-                y2: toIndex   * rowHeight + rowHeight / 2
+                entry, fromMilestone, key: String(edge.id ?? `${fromId}-${toId}-${i}`), fromId, toId,
+                lag: me.formatLag(edge.lag, edge.lagUnit), type, x1, x2,
+                y1 : fromIndex * rowHeight + rowHeight / 2,
+                y2 : toIndex   * rowHeight + rowHeight / 2
             })
         }
 
@@ -689,30 +768,64 @@ class DependencyLayer extends Component {
             markerId          = `${me.id}__arrowhead`,
             highlightMarkerId = `${me.id}__arrowhead-highlighted`,
             esc               = val => StringUtil.escapeHtml(String(val)),
-            paths             = me.#routes.map(({entry, fromMilestone, key, fromId, toId, type, x1, y1, x2, y2, startOffsetY}) => {
+            round             = value => Math.round(value * 100) / 100,
+            // Labels of links arriving at the same point, counted to stack them instead of drawing one over another
+            lagAnchors        = new Map(),
+            paths             = me.#routes.map(({entry, fromMilestone, key, fromId, lag, toId, type, x1, y1, x2, y2, startOffsetY}) => {
                 let highlighted = me.#highlightedDependencySet.has(key),
-                    cls         = ['neo-gantt-dependency-arrow', `neo-type-${type.toLowerCase()}`];
+                    selected    = me.#selectedDependencySet.has(key),
+                    cls         = ['neo-gantt-dependency-arrow', `neo-type-${type.toLowerCase()}`],
+                    lagLabel    = null;
+
+                if (lag) {
+                    let finish = type === 'FF' || type === 'SF',
+                        anchor = `${finish}|${round(x2)}|${round(y2)}`,
+                        stack  = lagAnchors.get(anchor) || 0,
+                        top    = round(y2 - me.#pageOffset - stack * LAG_STACK_PX);
+
+                    lagAnchors.set(anchor, stack + 1);
+
+                    // Before the arrowhead, on the side the route arrives from: start links enter a start from
+                    // the inline start, finish links a finish from the inline end
+                    lagLabel = finish
+                        ? {text: lag, insetInlineStart: round(x2 + ARROW_STUB_PX), top}
+                        : {text: lag, insetInlineEnd  : round(totalWidth - x2 + ARROW_STUB_PX), top}
+                }
 
                 if (highlighted) cls.push('neo-gantt-dependency-arrow-highlighted');
+                if (selected)    cls.push('neo-gantt-dependency-arrow-selected');
 
                 return {
                     tag         : 'path',
                     id          : `${me.id}__dep__${key}`,
                     cls,
                     d           : me.buildPathD(x1, y1 - me.#pageOffset, x2, y2 - me.#pageOffset, type, fromMilestone, startOffsetY, entry),
+                    lagLabel,
                     'marker-end': `url(#${highlighted ? highlightMarkerId : markerId})`,
-                    data        : {dependencyId: key, fromId, toId, type, ...(highlighted ? {highlighted: 'true'} : {})}
+                    data        : {dependencyId: key, fromId, toId, type, ...(highlighted ? {highlighted: 'true'} : {}), ...(selected ? {selected: 'true'} : {})}
                 }
             }),
             escMarkerId          = esc(markerId),
             escHighlightMarkerId = esc(highlightMarkerId),
             escCompId            = esc(me.id),
+            // The transparent hit path below each arrow takes the pointer; the arrow itself does not. Only the arrow
+            // carries `data-dependency-id`, so that attribute still finds one node per link
             pathHtml             = paths.map(p =>
+                `<path id="${esc(p.id)}__hit" class="neo-gantt-dependency-hit${p.data.selected ? ' neo-selected' : ''}" d="${esc(p.d)}"` +
+                ` data-dependency-hit="${esc(p.data.dependencyId)}"></path>` +
                 `<path id="${esc(p.id)}" class="${esc(p.cls.join(' '))}" d="${esc(p.d)}" marker-end="${esc(p['marker-end'])}"` +
                 ` data-dependency-id="${esc(p.data.dependencyId)}" data-from-id="${esc(p.data.fromId)}"` +
                 ` data-to-id="${esc(p.data.toId)}" data-type="${esc(p.data.type)}"` +
-                `${p.data.highlighted ? ' data-highlighted="true"' : ''}></path>`
+                `${p.data.highlighted ? ' data-highlighted="true"' : ''}${p.data.selected ? ' data-selected="true"' : ''}></path>`
             ).join(''),
+            lagHtml              = paths.filter(p => p.lagLabel).map(({data, id, lagLabel}) => {
+                let inset = 'insetInlineEnd' in lagLabel
+                    ? `inset-inline-end:${lagLabel.insetInlineEnd}px`
+                    : `inset-inline-start:${lagLabel.insetInlineStart}px`;
+
+                return `<div id="${esc(id)}__lag" class="neo-gantt-dependency-lag" style="${inset};top:${lagLabel.top}px"` +
+                    ` data-dependency-lag="${esc(data.dependencyId)}">${esc(lagLabel.text)}</div>`
+            }).join(''),
             nextStart       = `${me.axisLeft || 0}px`,
             nextWidth       = `${totalWidth}px`,
             nextHeight      = `${totalHeight}px`,
@@ -726,7 +839,7 @@ class DependencyLayer extends Component {
                 `<marker id="${escHighlightMarkerId}" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto" viewBox="0 0 6 6">` +
                 `<path id="${escHighlightMarkerId}__path" class="neo-gantt-dependency-arrowhead neo-gantt-dependency-arrowhead-highlighted" d="M 0 0 L 6 3 L 0 6 z"></path>` +
                 `</marker>` +
-                `</defs>${pathHtml}</svg>`,
+                `</defs>${pathHtml}</svg>${lagHtml}`,
             overflowY       = Number.isFinite(me.#pageHeight) ? 'clip' : null,
             changed         = vdom.style.insetInlineStart !== nextStart || vdom.style.width !== nextWidth || vdom.style.height !== nextHeight ||
                 vdom.html !== nextHtml || (vdom.style.overflowY ?? null) !== overflowY;

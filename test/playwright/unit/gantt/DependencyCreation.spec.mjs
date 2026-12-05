@@ -254,3 +254,53 @@ for (const [keys, daysOff] of [[['stage:7', 'mix/52', 'review:4'], [0, 6]], [[27
         }
     })
 }
+
+test('a click selects a link, Escape or a click elsewhere clears it, and Delete unlinks it through the store or the service', () => {
+    const gantt = chart(['a', 'b', 'c'], [0, 6], false, {dependencyStore: {data: [
+        {id: 'ab', fromId: 'a', toId: 'c', type: 'FS'}, {id: 'bc', fromId: 'b', toId: 'c', type: 'SS'}
+    ]}});
+    const hit = id => ({path: [{cls: ['neo-gantt-dependency-hit'], data: {dependencyHit: id}}, root(gantt)]}),
+          key = (key, target={tagName: 'div'}) => gantt.onSchedulerKeyDown({key, path: [target, root(gantt)]});
+
+    try {
+        gantt.onDependencyClick(hit('ab'));
+        expect(gantt.selectedDependencyIds).toEqual(['ab']);
+        expect(gantt.dependencyLayer.selectedDependencyIds).toEqual(['ab']);
+        expect(gantt.dependencyLayer.arrows.find(arrow => arrow.data.dependencyId === 'ab').data.selected).toBe('true');
+        key('Escape');
+        expect(gantt.dependencyLayer.selectedDependencyIds).toEqual([]);
+
+        gantt.onDependencyClick(hit('ab'));
+        gantt.onDependencyClick({path: [bar(gantt, 'a'), root(gantt)]});
+        expect(gantt.selectedDependencyIds).toEqual([]);
+
+        // A key typed into a field is not a command for the selected link
+        gantt.onDependencyClick(hit('ab'));
+        key('Delete', {tagName: 'input'});
+        key('Backspace', {tagName: 'div', isContentEditable: true});
+        expect(gantt.dependencyStore.get('ab')).toBeTruthy();
+
+        key('Delete');
+        expect(gantt.dependencyStore.get('ab')).toBeFalsy();
+        expect(gantt.selectedDependencyIds).toEqual([]);
+        expect(gantt.dependencyLayer.arrows.map(arrow => arrow.data.dependencyId)).toEqual(['bc']);
+        expect(gantt.unlinkTasks('ab')).toEqual({status: 'refused', reason: 'unknown-link'});
+
+        // A service that owns the links decides; a link it keeps stays selected
+        const asked = [];
+        gantt.schedule = {unlinkTasks: edge => (asked.push(edge.id), {status: 'refused', message: 'Locked'})};
+        gantt.onDependencyClick(hit('bc'));
+        key('Delete');
+        expect(asked).toEqual(['bc']);
+        expect(gantt.selectedDependencyIds).toEqual(['bc']);
+        gantt.schedule = {dependencyStore: {}, unlinkTasks: () => ({status: 'committed'})};
+        expect(gantt.unlinkTasks({id: 'bc'})).toEqual({status: 'refused', message: gantt.labels.refusedStoreMismatch});
+        gantt.schedule = null;
+        expect(gantt.unlinkTasks(gantt.dependencyStore.get('bc')).status).toBe('committed');
+        expect(gantt.dependencyStore.getCount()).toBe(0)
+    } finally {
+        const {store, dependencyStore, timeAxis} = gantt;
+        gantt.destroy();
+        for (const owned of [store, dependencyStore, timeAxis]) if (!owned.isDestroyed) owned.destroy()
+    }
+});

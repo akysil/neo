@@ -263,3 +263,79 @@ test('uses insetInlineStart for axisLeft and honors negative RTL scrollLeft offs
         layer.destroy(); links.destroy(); store.destroy(); axis.destroy()
     }
 });
+
+test('a link with lag projects an escaped label before its arrowhead, through the labels; a link without lag projects none', () => {
+    const day  = 86_400_000,
+          date = x => new Date(epoch + x * day),
+          task = (id, from, to) => ({id, title: id, isLeaf: true, collapsed: false, parentId: null, startDate: date(from), endDate: date(to)});
+    const store = Neo.create(TaskStore, {data: [task('a', 1, 3), task('b', 5, 7), task('c', 7, 9), task('d', 2, 4)]});
+    const links = Neo.create(DependencyStore, {data: [
+        {id: 'ab', fromId: 'a', toId: 'b', type: 'FS', lag: 2, lagUnit: 'day'},
+        {id: 'bc', fromId: 'b', toId: 'c', type: 'FS', lag: 0, lagUnit: 'day'},
+        {id: 'cd', fromId: 'c', toId: 'd', type: 'FF', lag: -90, lagUnit: 'minute'}
+    ]});
+    // 100 px per day
+    const axis  = Neo.create(TimeAxis, {start: date(0), end: date(12), pxPerMinute: 100 / 1440});
+    const layer = Neo.create(DependencyLayer, {appName, taskStore: store, dependencyStore: links, rowHeight: 40,
+        timeAxis: axis, viewportWidth: 1200});
+
+    try {
+        const [ab, bc, cd] = layer.project();
+        // The finish-to-start arrow arrives at b's start (x 500, row 1 centre y 60) from the inline start
+        expect(ab.lagLabel).toEqual({text: '+2d', insetInlineEnd: 1200 - 500 + 12, top: 60});
+        expect(bc.lagLabel).toBeNull();
+        // A finish link arrives at d's finish (x 400) from the inline end
+        expect(cd.lagLabel).toEqual({text: '-90m', insetInlineStart: 412, top: 140});
+        expect(layer.vdom.html.match(/neo-gantt-dependency-lag/g)).toHaveLength(2);
+        expect(layer.vdom.html).toContain('style="inset-inline-end:712px;top:60px" data-dependency-lag="ab">+2d</div>');
+        expect(layer.vdom.html).not.toContain('data-dependency-lag="bc"');
+        // Only the arrow names its link in data-dependency-id
+        expect(layer.vdom.html.match(/data-dependency-id="ab"/g)).toHaveLength(1);
+
+        layer.labels = {...layer.labels, lagDay: '<b>{lag} days</b>'};
+        expect(layer.arrows[0].lagLabel.text).toBe('<b>+2 days</b>');
+        expect(layer.vdom.html).toContain('>&lt;b&gt;+2 days&lt;/b&gt;</div>');
+        expect(layer.formatLag(4, 'hours')).toBe('+4h');
+        expect(layer.formatLag(0, 'day')).toBe('');
+        expect(layer.formatLag(0.001, 'day')).toBe('');
+        // A second lagged link into b arrives at the same point: its label stacks above the first one
+        links.add({id: 'db', fromId: 'd', toId: 'b', type: 'FS', lag: 1, lagUnit: 'day'});
+        expect(layer.project().map(({lagLabel}) => lagLabel?.top)).toEqual([60, undefined, 140, 48])
+    } finally {
+        layer.destroy(); links.destroy(); store.destroy(); axis.destroy()
+    }
+});
+
+test('each link lies on a transparent hit path, and its selection survives a re-projection', () => {
+    const date  = x => new Date(epoch + x * 60_000);
+    const task  = (id, from, to) => ({id, title: id, isLeaf: true, collapsed: false, parentId: null, startDate: date(from), endDate: date(to)});
+    const store = Neo.create(TaskStore, {data: [task('a', 10, 20), task('b', 60, 80), task('c', 100, 120)]});
+    const links = Neo.create(DependencyStore, {data: [{id: 'ab', fromId: 'a', toId: 'b', type: 'FS'}, {id: 'bc', fromId: 'b', toId: 'c', type: 'FS'}]});
+    const axis  = Neo.create(TimeAxis, {start: date(0), end: date(4000), pxPerMinute: 1});
+    const layer = Neo.create(DependencyLayer, {appName, taskStore: store, dependencyStore: links, timeAxis: axis,
+        bufferPx: 0, viewportWidth: 400});
+    const hits = () => [...layer.vdom.html.matchAll(/<path id="[^"]+__hit" class="([^"]+)" d="([^"]+)" data-dependency-hit="([^"]+)">/g)]
+        .map(([, cls, d, id]) => ({cls, d, id}));
+
+    try {
+        const arrows = layer.project();
+        expect(hits()).toEqual(arrows.map(({d, data}) => ({cls: 'neo-gantt-dependency-hit', d, id: data.dependencyId})));
+
+        layer.selectedDependencyIds = ['bc'];
+        expect(layer.arrows[1].cls).toContain('neo-gantt-dependency-arrow-selected');
+        expect(layer.arrows[0].cls).not.toContain('neo-gantt-dependency-arrow-selected');
+        expect(hits()[1].cls).toBe('neo-gantt-dependency-hit neo-selected');
+        expect(layer.vdom.html).toContain('data-type="FS" data-selected="true"');
+
+        // A scroll beyond the projected window re-projects from the stores: the link stays selected
+        layer.scrollLeft = 2000;
+        layer.scrollLeft = 0;
+        expect(layer.arrows[1].data.selected).toBe('true');
+        expect(hits()[1].cls).toBe('neo-gantt-dependency-hit neo-selected');
+
+        layer.selectedDependencyIds = [];
+        expect(layer.vdom.html).not.toContain('selected')
+    } finally {
+        layer.destroy(); links.destroy(); store.destroy(); axis.destroy()
+    }
+});
