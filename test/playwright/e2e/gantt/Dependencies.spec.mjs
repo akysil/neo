@@ -136,6 +136,19 @@ async function storeHasLink(page, id) {
     }, id)
 }
 
+/**
+ * @summary Clicks the middle of a link's hit band, along its route: the centre of its box can lie off the route.
+ * @param {Object} page
+ * @param {Object} hit Locator of the hit path
+ */
+async function clickLink(page, hit) {
+    const {x, y} = await hit.evaluate(path => {
+        const point = path.getPointAtLength(path.getTotalLength() / 2).matrixTransform(path.getScreenCTM());
+        return {x: point.x, y: point.y}
+    });
+    await page.mouse.click(x, y)
+}
+
 test('lag is drawn as a label before the arrowhead of each link that has it', async ({page}) => {
     await openPlan(page);
     const labels = page.locator('.neo-gantt-dependency-lag');
@@ -157,7 +170,7 @@ test('a link takes the pointer on a band wider than its stroke, stays selected w
     await openPlan(page);
     const id     = 'submit-golive',
           arrow  = page.locator(`.neo-gantt-dependency-arrow[data-dependency-id="${id}"]`),
-          hit    = page.locator(`[data-dependency-hit="${id}"]`),
+          hit    = page.locator(`[data-dependency-hit="string:${id}"]`),
           scroll = left => page.evaluate(left => { document.querySelector('.neo-grid-horizontal-scrollbar').scrollLeft = left }, left);
 
     await scroll(10_000);
@@ -165,9 +178,11 @@ test('a link takes the pointer on a band wider than its stroke, stays selected w
 
     expect(await arrow.evaluate(node => getComputedStyle(node).strokeWidth)).toBe('1.75px');
     expect(parseFloat(await hit.evaluate(node => getComputedStyle(node).strokeWidth))).toBeGreaterThanOrEqual(8);
+    await expect(hit).toHaveAttribute('role', 'img');
+    await expect(hit).toHaveAttribute('aria-label', /^Link from .+ to .+$/);
 
-    // A point 3.5 px beside the route, 20 px after its start (its end it shares with the link from the landing page):
-    // outside the stroke, inside the hit band
+    // A point 3.5 px beside the route, 20 px after the start of its hit band (its end it shares with the link from
+    // the landing page): outside the stroke, inside the hit band
     const point = await hit.evaluate(path => {
         const matrix = path.getScreenCTM(), at = 20,
               a      = path.getPointAtLength(at).matrixTransform(matrix), b = path.getPointAtLength(at + 1).matrixTransform(matrix),
@@ -183,8 +198,10 @@ test('a link takes the pointer on a band wider than its stroke, stays selected w
     }).toBe(true);
     await page.mouse.click(point.x, point.y);
     await expect(arrow).toHaveAttribute('data-selected', 'true');
-    await expect(arrow).toHaveClass(/neo-gantt-dependency-arrow-selected/);
     await expect(page.locator('[data-selected="true"]')).toHaveCount(1);
+    // The band shows the selection; the arrow keeps its stroke
+    await expect(hit).toHaveClass(/neo-selected/);
+    expect(await arrow.evaluate(node => getComputedStyle(node).strokeWidth)).toBe('1.75px');
 
     // Scroll out of the projected window and back: the layer redraws its links from the stores
     await arrow.evaluate(node => { node.dataset.before = 'true' });
@@ -204,19 +221,38 @@ test('a link takes the pointer on a band wider than its stroke, stays selected w
 test('Escape and a click beside the links clear the selection, and Delete then removes nothing', async ({page}) => {
     await openPlan(page);
     const arrow = page.locator('[data-dependency-id="bugs-submit"]'),
-          hit   = page.locator('[data-dependency-hit="bugs-submit"]');
+          hit   = page.locator('[data-dependency-hit="string:bugs-submit"]');
 
-    await hit.click();
+    await clickLink(page, hit);
     await expect(arrow).toHaveAttribute('data-selected', 'true');
     await page.keyboard.press('Escape');
     await expect(page.locator('[data-selected="true"]')).toHaveCount(0);
 
-    await hit.click();
+    await clickLink(page, hit);
     await expect(arrow).toHaveAttribute('data-selected', 'true');
     await bar(page, 'press').click();
     await expect(page.locator('[data-selected="true"]')).toHaveCount(0);
     await page.keyboard.press('Delete');
     expect(await links(page)).toEqual(SEED)
+});
+
+test('with no bar hovered, as on a device without hover, a finish dot still takes the pointer from the link leaving it', async ({page}) => {
+    await openPlan(page);
+    await page.mouse.move(0, 0);
+    // submit's link to go-live leaves through submit's finish dot; nothing hides the link's band from the pointer here
+    const port   = await bar(page, 'submit').locator('.neo-gantt-link-terminal').boundingBox(),
+          target = await page.evaluate(({x, y}) => {
+              const node = document.elementFromPoint(x, y);
+              return {terminal: Boolean(node.closest('.neo-gantt-link-terminal')), hit: Boolean(node.closest('.neo-gantt-dependency-hit'))}
+          }, {x: port.x + port.width / 2, y: port.y + port.height / 2});
+
+    expect(target).toEqual({terminal: true, hit: false});
+    // Further along, the same link's band takes the pointer
+    const band = await page.locator('[data-dependency-hit="string:submit-golive"]').evaluate(path => {
+        const point = path.getPointAtLength(path.getTotalLength() / 2).matrixTransform(path.getScreenCTM());
+        return document.elementFromPoint(point.x, point.y) === path
+    });
+    expect(band).toBe(true)
 });
 
 test('a keyboard user links two tasks with L on each, and Reset restores the starting plan', async ({page}) => {

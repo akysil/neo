@@ -8,7 +8,11 @@ import TimeAxis        from '../timeline/TimeAxis.mjs';
 import {isDescriptor}  from '../core/ConfigSymbols.mjs';
 
 const ARROW_STUB_PX = 12,
-      LAG_STACK_PX  = 12;
+      LAG_GAP_PX    = 4,
+      LAG_STACK_PX  = 12,
+      // A bar's finish terminal takes the pointer up to 20 px beyond the finish and 11 px above and below its centre:
+      // a hit path leaves this much of its route free where it leaves or reaches a finish
+      TERMINAL_CLEAR_PX = 28;
 
 /**
  * @summary Single SVG dependency-arrow overlay (`Neo.gantt.DependencyLayer`) for `Neo.gantt.Container`.
@@ -19,9 +23,9 @@ const ARROW_STUB_PX = 12,
  * projected into `<path class="neo-gantt-dependency-arrow">` descriptors.
  *
  * The layer replaces the visible arrows and their marker definitions together as one SVG fragment. Each arrow lies
- * on a wider transparent hit path (`.neo-gantt-dependency-hit`) that takes the pointer, and a link with a non-zero
- * `lag` gets an HTML label (`.neo-gantt-dependency-lag`) before its arrowhead. The label stays outside the SVG, so
- * it still reads correctly where the SVG mirrors in RTL.
+ * on a wider transparent hit path (`.neo-gantt-dependency-hit`) that takes the pointer and names the link for
+ * assistive technology, and a link with a non-zero `lag` gets an HTML label (`.neo-gantt-dependency-lag`) before its
+ * arrowhead. The label stays outside the SVG, so it still reads correctly where the SVG mirrors in RTL.
  * It escapes record-derived attributes and skips the DOM update when the fragment and its bounds are unchanged.
  *
  * An input that changes re-projects the arrows at once; a `set()` of several inputs projects once, after the last
@@ -86,17 +90,20 @@ class DependencyLayer extends Component {
          */
         highlightedDependencyIds_: [],
         /**
-         * Lag label texts, merged shallowly. `{lag}` is replaced with the signed lag, for example `+2`.
-         * @member {Object} labels_={lagDay:'{lag}d',lagHour:'{lag}h',lagMinute:'{lag}m'}
+         * Link texts, merged shallowly. In the lag texts (`lagDay`, `lagHour`, `lagMinute`) `{lag}` is replaced with
+         * the signed lag, for example `+2`; `dependencyLink`, a link's accessible name, replaces `{from}` and `{to}`
+         * with the titles of its tasks.
+         * @member {Object} labels_
          * @reactive
          */
         labels_: {
             [isDescriptor]: true,
             merge         : 'shallow',
             value         : {
-                lagDay   : '{lag}d',
-                lagHour  : '{lag}h',
-                lagMinute: '{lag}m'
+                dependencyLink: 'Link from {from} to {to}',
+                lagDay        : '{lag}d',
+                lagHour       : '{lag}h',
+                lagMinute     : '{lag}m'
             }
         },
         /**
@@ -112,9 +119,11 @@ class DependencyLayer extends Component {
          */
         scrollLeft_: 0,
         /**
-         * Array of dependency edge keys drawn as selected (`.neo-gantt-dependency-arrow-selected`,
-         * `data-selected="true"`). A config, so the selection survives every re-projection.
+         * Array of dependency edge keys drawn as selected (`data-selected="true"` on the arrow, `.neo-selected` on
+         * its hit path). A config, so the selection survives every re-projection. Keys match by type: `7` selects
+         * the link keyed `7`, not the one keyed `'7'`.
          * @member {Array<String|Number>} selectedDependencyIds_=[]
+         * @protected
          * @reactive
          */
         selectedDependencyIds_: [],
@@ -136,6 +145,12 @@ class DependencyLayer extends Component {
          * @reactive
          */
         timeAxis_: null,
+        /**
+         * Field name on task records holding the title, used in a link's accessible name.
+         * @member {String} titleField_='title'
+         * @reactive
+         */
+        titleField_: 'title',
         /**
          * Visible center viewport width in pixels.
          * @member {Number} viewportWidth_=1200
@@ -223,7 +238,7 @@ class DependencyLayer extends Component {
      */
     #routes = []
     /**
-     * Normalized string set of `selectedDependencyIds` for $O(1)$ lookup during SVG arrow projection.
+     * Typed keys of `selectedDependencyIds` (see {@link #typedKey}) for $O(1)$ lookup during SVG arrow projection.
      * @member {Set<String>} #selectedDependencySet
      * @private
      */
@@ -304,9 +319,9 @@ class DependencyLayer extends Component {
     }
 
     /**
-     * @summary Re-projects the arrows with the new lag label texts.
-     * @param {Object} value
-     * @param {Object} oldValue
+     * @summary Re-projects the arrows with the new lag label texts and accessible names.
+     * @param {Object} value    The merged link texts
+     * @param {Object} oldValue The previous link texts
      * @protected
      */
     afterSetLabels(value, oldValue) {
@@ -338,13 +353,13 @@ class DependencyLayer extends Component {
 
     /**
      * @summary Updates `#selectedDependencySet` and re-projects arrows when `selectedDependencyIds` changes.
-     * @param {Array<String|Number>|null} value
-     * @param {Array<String|Number>|null} oldValue
+     * @param {Array<String|Number>|null} value    The keys of the links to draw as selected
+     * @param {Array<String|Number>|null} oldValue The keys drawn as selected before
      * @protected
      */
     afterSetSelectedDependencyIds(value, oldValue) {
         this.#selectedDependencySet = new Set(
-            Array.isArray(value) ? value.map(id => String(id)) : []
+            Array.isArray(value) ? value.map(id => DependencyLayer.typedKey(id)) : []
         );
 
         this.onInputChange(oldValue)
@@ -379,6 +394,16 @@ class DependencyLayer extends Component {
      */
     afterSetTimeAxis(value, oldValue) {
         this.releaseOwnedInput(value, oldValue);
+        this.onInputChange(oldValue)
+    }
+
+    /**
+     * @summary Re-projects the arrows so their accessible names read the new title field.
+     * @param {String} value    The task field holding the title
+     * @param {String} oldValue The previous title field
+     * @protected
+     */
+    afterSetTitleField(value, oldValue) {
         this.onInputChange(oldValue)
     }
 
@@ -512,23 +537,23 @@ class DependencyLayer extends Component {
     /**
      * @summary Formats a link's lag for its label through {@link #labels}, for example `+2d`. Units follow
      * {@link Neo.gantt.Cascade#convertLagToMs}: `day(s)`, `hour(s)`, anything else minutes.
+     * The value is shown as stored, unrounded, so the label never reads a delay other than the one scheduled.
      * @param {Number} lag                The signed lag
      * @param {String} [lagUnit='minute'] The lag's unit
      * @returns {String} The label text, empty without lag
+     * @protected
      */
     formatLag(lag, lagUnit='minute') {
-        let value = Number(lag),
-            size  = Math.round(Math.abs(value) * 100) / 100;
+        let value = Number(lag);
 
-        // A lag that rounds to zero would read `+0d`
-        if (!size || !Number.isFinite(size)) {
+        if (!value || !Number.isFinite(value)) {
             return ''
         }
 
         let unit = String(lagUnit || 'minute').toLowerCase(),
             key  = unit === 'day' || unit === 'days' ? 'lagDay' : unit === 'hour' || unit === 'hours' ? 'lagHour' : 'lagMinute';
 
-        return String(this.labels?.[key] ?? '{lag}').replace('{lag}', `${value > 0 ? '+' : '-'}${size}`)
+        return String(this.labels?.[key] ?? '{lag}').replace('{lag}', `${value > 0 ? '+' : '-'}${Math.abs(value)}`)
     }
 
     /**
@@ -704,9 +729,14 @@ class DependencyLayer extends Component {
                 }
             }
 
+            let id   = edge.id ?? `${fromId}-${toId}-${i}`,
+                name = String(me.labels?.dependencyLink ?? '')
+                    .replace('{from}', () => String(fromTask[me.titleField] ?? fromId))
+                    .replace('{to}',   () => String(toTask[me.titleField]   ?? toId));
+
             paths.push({
-                entry, fromMilestone, key: String(edge.id ?? `${fromId}-${toId}-${i}`), fromId, toId,
-                lag: me.formatLag(edge.lag, edge.lagUnit), type, x1, x2,
+                entry, fromMilestone, hitKey: DependencyLayer.typedKey(id), key: String(id), fromId, toId,
+                lag: me.formatLag(edge.lag, edge.lagUnit), name, type, x1, x2,
                 y1 : fromIndex * rowHeight + rowHeight / 2,
                 y2 : toIndex   * rowHeight + rowHeight / 2
             })
@@ -746,6 +776,58 @@ class DependencyLayer extends Component {
     }
 
     /**
+     * @summary Shortens a route by `length` pixels along its course, at its start or its end, as straight runs.
+     * A rounded corner becomes the two runs through its control point, at most a pixel off the curve.
+     * @param {String}  d             An `M`, `L` and `Q` path from {@link #buildPathD}
+     * @param {Number}  length        The pixels to leave out
+     * @param {Boolean} [atEnd=false] Shorten the end instead of the start
+     * @returns {String|null} The shorter path, or `null` when the route is not longer than `length`
+     * @protected
+     */
+    static trimPathD(d, length, atEnd=false) {
+        let tokens = d.trim().split(/\s+/),
+            points = [],
+            i      = 0;
+
+        while (i < tokens.length) {
+            let count = tokens[i] === 'Q' ? 2 : 1;
+            for (let n = 0; n < count; n++) points.push([Number(tokens[i + 1 + n * 2]), Number(tokens[i + 2 + n * 2])]);
+            i += 1 + count * 2
+        }
+
+        if (atEnd) points.reverse();
+
+        for (let left = length, n = 1; n < points.length; n++) {
+            let [x0, y0] = points[n - 1],
+                [x1, y1] = points[n],
+                run      = Math.hypot(x1 - x0, y1 - y0);
+
+            if (run > left) {
+                let t     = left / run,
+                    start = [Math.round((x0 + (x1 - x0) * t) * 100) / 100, Math.round((y0 + (y1 - y0) * t) * 100) / 100],
+                    rest  = [start, ...points.slice(n)];
+
+                if (atEnd) rest.reverse();
+                return rest.map(([x, y], index) => `${index ? 'L' : 'M'} ${x} ${y}`).join(' ')
+            }
+
+            left -= run
+        }
+
+        return null
+    }
+
+    /**
+     * @summary A key with its type, so the link keyed `7` and the one keyed `'7'` stay apart once written to the DOM.
+     * @param {String|Number} id A dependency key
+     * @returns {String} For example `number:7` or `string:7`
+     * @protected
+     */
+    static typedKey(id) {
+        return `${typeof id}:${id}`
+    }
+
+    /**
      * @summary Retires a replaced input created by this layer.
      * @param {*} value    The input being installed
      * @param {*} oldValue The input it replaces
@@ -771,35 +853,47 @@ class DependencyLayer extends Component {
             round             = value => Math.round(value * 100) / 100,
             // Labels of links arriving at the same point, counted to stack them instead of drawing one over another
             lagAnchors        = new Map(),
-            paths             = me.#routes.map(({entry, fromMilestone, key, fromId, lag, toId, type, x1, y1, x2, y2, startOffsetY}) => {
+            paths             = me.#routes.map(({entry, fromMilestone, hitKey, key, fromId, lag, name, toId, type, x1, y1, x2, y2, startOffsetY}) => {
                 let highlighted = me.#highlightedDependencySet.has(key),
-                    selected    = me.#selectedDependencySet.has(key),
+                    selected    = me.#selectedDependencySet.has(hitKey),
                     cls         = ['neo-gantt-dependency-arrow', `neo-type-${type.toLowerCase()}`],
+                    d           = me.buildPathD(x1, y1 - me.#pageOffset, x2, y2 - me.#pageOffset, type, fromMilestone, startOffsetY, entry),
+                    hitD        = d,
                     lagLabel    = null;
 
                 if (lag) {
+                    // Before the arrowhead, on the side the route arrives from: start links enter a start from the
+                    // inline start, finish links a finish from the inline end. An adjacent link drops onto the top of
+                    // its target or rises to its bottom: its label stands beside that last run, above or below the tip
                     let finish = type === 'FF' || type === 'SF',
-                        anchor = `${finish}|${round(x2)}|${round(y2)}`,
+                        below  = entry?.offsetY > 0,
+                        tipX   = entry ? entry.x : x2,
+                        tipY   = entry ? y2 + entry.offsetY : y2,
+                        anchor = `${finish}|${round(tipX)}|${round(tipY)}`,
                         stack  = lagAnchors.get(anchor) || 0,
-                        top    = round(y2 - me.#pageOffset - stack * LAG_STACK_PX);
+                        top    = round(tipY - me.#pageOffset + (below ? 1 : -1) * stack * LAG_STACK_PX);
 
                     lagAnchors.set(anchor, stack + 1);
 
-                    // Before the arrowhead, on the side the route arrives from: start links enter a start from
-                    // the inline start, finish links a finish from the inline end
                     lagLabel = finish
-                        ? {text: lag, insetInlineStart: round(x2 + ARROW_STUB_PX), top}
-                        : {text: lag, insetInlineEnd  : round(totalWidth - x2 + ARROW_STUB_PX), top}
+                        ? {text: lag, insetInlineStart: round(tipX + ARROW_STUB_PX), top}
+                        : {text: lag, insetInlineEnd  : round(totalWidth - tipX + (entry ? LAG_GAP_PX : ARROW_STUB_PX)), top};
+
+                    if (below) lagLabel.below = true
                 }
 
+                // The hit path leaves a finish's terminal to its bar, where the route leaves or reaches it
+                if (type === 'FS' || type === 'FF') hitD = DependencyLayer.trimPathD(hitD, TERMINAL_CLEAR_PX)       ?? hitD;
+                if (type === 'FF' || type === 'SF') hitD = DependencyLayer.trimPathD(hitD, TERMINAL_CLEAR_PX, true) ?? hitD;
+
                 if (highlighted) cls.push('neo-gantt-dependency-arrow-highlighted');
-                if (selected)    cls.push('neo-gantt-dependency-arrow-selected');
 
                 return {
                     tag         : 'path',
                     id          : `${me.id}__dep__${key}`,
                     cls,
-                    d           : me.buildPathD(x1, y1 - me.#pageOffset, x2, y2 - me.#pageOffset, type, fromMilestone, startOffsetY, entry),
+                    d,
+                    hit         : {d: hitD, key: hitKey, name},
                     lagLabel,
                     'marker-end': `url(#${highlighted ? highlightMarkerId : markerId})`,
                     data        : {dependencyId: key, fromId, toId, type, ...(highlighted ? {highlighted: 'true'} : {}), ...(selected ? {selected: 'true'} : {})}
@@ -809,10 +903,11 @@ class DependencyLayer extends Component {
             escHighlightMarkerId = esc(highlightMarkerId),
             escCompId            = esc(me.id),
             // The transparent hit path below each arrow takes the pointer; the arrow itself does not. Only the arrow
-            // carries `data-dependency-id`, so that attribute still finds one node per link
+            // carries `data-dependency-id`, so that attribute still finds one node per link. The hit path names its
+            // link by typed key, which keeps a link keyed `7` apart from one keyed `'7'`
             pathHtml             = paths.map(p =>
-                `<path id="${esc(p.id)}__hit" class="neo-gantt-dependency-hit${p.data.selected ? ' neo-selected' : ''}" d="${esc(p.d)}"` +
-                ` data-dependency-hit="${esc(p.data.dependencyId)}"></path>` +
+                `<path id="${esc(p.id)}__hit" class="neo-gantt-dependency-hit${p.data.selected ? ' neo-selected' : ''}" d="${esc(p.hit.d)}"` +
+                ` role="img" aria-label="${esc(p.hit.name)}" data-dependency-hit="${esc(p.hit.key)}"></path>` +
                 `<path id="${esc(p.id)}" class="${esc(p.cls.join(' '))}" d="${esc(p.d)}" marker-end="${esc(p['marker-end'])}"` +
                 ` data-dependency-id="${esc(p.data.dependencyId)}" data-from-id="${esc(p.data.fromId)}"` +
                 ` data-to-id="${esc(p.data.toId)}" data-type="${esc(p.data.type)}"` +
@@ -823,7 +918,7 @@ class DependencyLayer extends Component {
                     ? `inset-inline-end:${lagLabel.insetInlineEnd}px`
                     : `inset-inline-start:${lagLabel.insetInlineStart}px`;
 
-                return `<div id="${esc(id)}__lag" class="neo-gantt-dependency-lag" style="${inset};top:${lagLabel.top}px"` +
+                return `<div id="${esc(id)}__lag" class="neo-gantt-dependency-lag${lagLabel.below ? ' neo-below' : ''}" style="${inset};top:${lagLabel.top}px"` +
                     ` data-dependency-lag="${esc(data.dependencyId)}">${esc(lagLabel.text)}</div>`
             }).join(''),
             nextStart       = `${me.axisLeft || 0}px`,

@@ -137,10 +137,6 @@
             stroke: var(--neo-gantt-highlight-color);
             stroke-width: 2.25px;
         }
-
-        &.neo-gantt-dependency-arrow-selected {
-            stroke-width: 2.25px;
-        }
     }
 
     /* The pointer target of a link: wider than its arrow and transparent until the link is hovered or selected */
@@ -160,15 +156,11 @@
         }
     }
 
-    /* A hovered bar keeps its finish dot, and a drawn or dragged link its targets: the links stand aside */
+    /* A hovered bar keeps its finish dot, and a drawn or dragged link its targets: the links stand aside. Without
+       hover, a hit path already leaves out the stretch of its route at a finish, where the dot stands */
     &:has(.neo-timeline-bar:hover),
     &.neo-gantt-link-drawing,
     &.neo-is-dragging {
-        .neo-gantt-dependency-hit { pointer-events: none; }
-    }
-
-    /* Without hover the finish dots stay visible, and a link must not cover the one it starts from */
-    @media (hover: none) {
         .neo-gantt-dependency-hit { pointer-events: none; }
     }
 
@@ -183,6 +175,9 @@
         transform   : translateY(calc(-100% - 3px));
         unicode-bidi: plaintext;
         white-space : nowrap;
+
+        /* Beside a link that rises to the bottom of its target */
+        &.neo-below { transform: translateY(3px); }
     }
 
     .neo-gantt-dependency-arrowhead {

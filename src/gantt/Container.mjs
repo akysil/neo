@@ -46,6 +46,7 @@ class Container extends SchedulerContainer {
         startDateField       : {layer: 'startDateField'},
         store                : {layer: 'taskStore'},
         timeAxis             : {layer: 'timeAxis'},
+        titleField           : {layer: 'titleField'},
         windowId             : {layer: 'windowId'}
     })
 
@@ -139,13 +140,15 @@ class Container extends SchedulerContainer {
         /**
          * User-facing texts, merged shallowly so an app can translate or reword single keys.
          * `keyboardLinkStart` replaces `{title}` with the source task's title; the lag texts replace `{lag}` with a
-         * link's signed lag. The dependency layer receives them when it is created.
+         * link's signed lag, and `dependencyLink`, a link's accessible name, `{from}` and `{to}` with its tasks'
+         * titles. The dependency layer receives them when it is created.
          * @member {Object} labels
          */
         labels: {
             [isDescriptor]: true,
             merge         : 'shallow',
             value         : {
+                dependencyLink      : 'Link from {from} to {to}',
                 editTask            : 'Edit task',
                 keyboardLinkStart   : 'Link from {title}. Focus the destination and press L, or press Escape to cancel.',
                 lagDay              : '{lag}d',
@@ -188,6 +191,7 @@ class Container extends SchedulerContainer {
         /**
          * Keys of the selected links. A click on a link selects it, a click elsewhere in the chart or Escape
          * clears the selection, and Delete or Backspace removes the selected links through {@link #unlinkTasks}.
+         * Keys are the dependency store's own, type included: `7` and `'7'` name different links.
          * @member {Array<String|Number>} selectedDependencyIds_=[]
          * @reactive
          */
@@ -485,8 +489,8 @@ class Container extends SchedulerContainer {
 
     /**
      * @summary Forwards the selected links to the overlay.
-     * @param {Array<String|Number>} value
-     * @param {Array<String|Number>} oldValue
+     * @param {Array<String|Number>} value    The keys of the selected links
+     * @param {Array<String|Number>} oldValue The keys selected before
      * @protected
      */
     afterSetSelectedDependencyIds(value, oldValue) {
@@ -1402,7 +1406,9 @@ class Container extends SchedulerContainer {
      */
     onDependencyClick(data={}) {
         let hit = (data.path || []).find(node => node.cls?.includes('neo-gantt-dependency-hit')),
-            ids = hit?.data?.dependencyHit ? [hit.data.dependencyHit] : [];
+            // The hit path writes its key with the key's type (`number:7`), so the store finds the clicked record
+            [, type, key] = String(hit?.data?.dependencyHit ?? '').match(/^(\w+):(.*)$/s) || [],
+            ids           = key === undefined ? [] : [type === 'number' ? Number(key) : key];
 
         if (!Neo.isEqual(this.selectedDependencyIds, ids)) this.selectedDependencyIds = ids
     }

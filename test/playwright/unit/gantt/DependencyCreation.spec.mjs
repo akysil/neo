@@ -259,7 +259,7 @@ test('a click selects a link, Escape or a click elsewhere clears it, and Delete 
     const gantt = chart(['a', 'b', 'c'], [0, 6], false, {dependencyStore: {data: [
         {id: 'ab', fromId: 'a', toId: 'c', type: 'FS'}, {id: 'bc', fromId: 'b', toId: 'c', type: 'SS'}
     ]}});
-    const hit = id => ({path: [{cls: ['neo-gantt-dependency-hit'], data: {dependencyHit: id}}, root(gantt)]}),
+    const hit = id => ({path: [{cls: ['neo-gantt-dependency-hit'], data: {dependencyHit: `string:${id}`}}, root(gantt)]}),
           key = (key, target={tagName: 'div'}) => gantt.onSchedulerKeyDown({key, path: [target, root(gantt)]});
 
     try {
@@ -297,6 +297,36 @@ test('a click selects a link, Escape or a click elsewhere clears it, and Delete 
         expect(gantt.unlinkTasks({id: 'bc'})).toEqual({status: 'refused', message: gantt.labels.refusedStoreMismatch});
         gantt.schedule = null;
         expect(gantt.unlinkTasks(gantt.dependencyStore.get('bc')).status).toBe('committed');
+        expect(gantt.dependencyStore.getCount()).toBe(0)
+    } finally {
+        const {store, dependencyStore, timeAxis} = gantt;
+        gantt.destroy();
+        for (const owned of [store, dependencyStore, timeAxis]) if (!owned.isDestroyed) owned.destroy()
+    }
+});
+
+test('Delete removes exactly the clicked link when one is keyed 7 and another "7"', () => {
+    const gantt = chart(['a', 'b', 'c'], [0, 6], false, {dependencyStore: {data: [
+        {id: 7, fromId: 'a', toId: 'c', type: 'FS'}, {id: '7', fromId: 'b', toId: 'c', type: 'SS'}
+    ]}});
+    // The click carries the hit path's dataset as the DOM serializes it: strings only
+    const click = type => {
+        const [, key] = gantt.dependencyLayer.vdom.html.match(new RegExp(`data-dependency-hit="(${type}:7)"`));
+        gantt.onDependencyClick({path: [{cls: ['neo-gantt-dependency-hit'], data: {dependencyHit: key}}, root(gantt)]})
+    };
+    const del = () => gantt.onSchedulerKeyDown({key: 'Delete', path: [{tagName: 'div'}, root(gantt)]});
+
+    try {
+        click('number');
+        expect(gantt.selectedDependencyIds).toEqual([7]);
+        del();
+        expect(gantt.dependencyStore.get(7)).toBeNull();
+        expect(gantt.dependencyStore.get('7')).toBeTruthy();
+        expect(gantt.selectedDependencyIds).toEqual([]);
+
+        click('string');
+        expect(gantt.selectedDependencyIds).toEqual(['7']);
+        del();
         expect(gantt.dependencyStore.getCount()).toBe(0)
     } finally {
         const {store, dependencyStore, timeAxis} = gantt;

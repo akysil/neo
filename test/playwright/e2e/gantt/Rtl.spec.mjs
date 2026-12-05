@@ -258,6 +258,36 @@ test.describe('RTL support for Timeline, Gantt & Scheduler', () => {
         }
     });
 
+    test('Gantt dependencies: a lag label stands beside the mirrored last run of a link into an adjacent task', async ({page}) => {
+        await enableRtl(page);
+        await page.goto('/examples/gantt/dependencies/index.html');
+        await expect(page.locator('.neo-gantt-dependency-lag')).toHaveCount(3, {timeout: 30000});
+
+        // A finish-to-start link into the next row turns down onto its target's top edge: its route rounds a corner
+        const id = await page.evaluate(() => [...document.querySelectorAll('.neo-gantt-dependency-arrow')]
+            .find(path => path.getAttribute('d').includes(' Q '))?.dataset.dependencyId);
+        expect(id).toBeTruthy();
+
+        await expect.poll(() => page.workers().some(worker => worker.url().includes('worker/App'))).toBe(true);
+        await page.workers().find(worker => worker.url().includes('worker/App')).evaluate(id => {
+            const gantt = [...globalThis.Neo.manager.Instance.items.values()].find(item => item.ntype === 'gantt');
+            gantt.dependencyStore.get(id).set({lag: 3, lagUnit: 'hour'})
+        }, id);
+        const label = page.locator(`[data-dependency-lag="${id}"]`);
+        await expect(label).toHaveText('+3h');
+        await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+        const {box, end} = await page.evaluate(id => {
+            const arrow = document.querySelector(`[data-dependency-id="${id}"]`),
+                  end   = arrow.getPointAtLength(arrow.getTotalLength()).matrixTransform(arrow.getScreenCTM()),
+                  box   = document.querySelector(`[data-dependency-lag="${id}"]`).getBoundingClientRect();
+            return {box: {left: box.left, bottom: box.bottom}, end: {x: end.x, y: end.y}}
+        }, id);
+        // 4 px to the right of the mirrored run, the inline-start side on this page, ending above its tip
+        expect(Math.abs(box.left - (end.x + 4))).toBeLessThanOrEqual(1);
+        expect(box.bottom).toBeLessThanOrEqual(end.y)
+    });
+
     test('Scheduler dragAndResize: drag, start/end edge resize, and keyboard ArrowLeft/ArrowRight mirror cleanly in RTL', async ({page}) => {
         await enableRtl(page);
         await page.goto('/examples/scheduler/dragAndResize/index.html');
