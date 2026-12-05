@@ -4,6 +4,7 @@ import Neo            from '../../../../src/Neo.mjs';
 import '../../../../src/core/_export.mjs';
 import '../../../../src/manager/Instance.mjs';
 import Gantt              from '../../../../src/gantt/Container.mjs';
+import DependencyLayer    from '../../../../src/gantt/DependencyLayer.mjs';
 import DependencyStore    from '../../../../src/gantt/DependencyStore.mjs';
 import GanttEventDragZone from '../../../../src/gantt/EventDragZone.mjs';
 import TaskStore          from '../../../../src/gantt/TaskStore.mjs';
@@ -349,6 +350,34 @@ test('Delete removes exactly the clicked link when the HTML parser would merge t
         gantt.onSchedulerKeyDown({key: 'Delete', path: [{tagName: 'div'}, root(gantt)]});
         expect(gantt.dependencyStore.get('two\rparts')).toBeFalsy();
         expect(gantt.dependencyStore.get('two\nparts')).toBeTruthy()
+    } finally {
+        const {store, dependencyStore, timeAxis} = gantt;
+        gantt.destroy();
+        for (const owned of [store, dependencyStore, timeAxis]) if (!owned.isDestroyed) owned.destroy()
+    }
+});
+
+test('a key with a lone surrogate, a percent sign or a NUL projects beside an ordinary link, and Delete removes exactly it', () => {
+    const odd   = ['\uD800', '50%', 'a\0b'],
+          gantt = chart(['a', 'b', 'c'], [0, 6], false, {dependencyStore: {data: [
+              {id: 'plain', fromId: 'a', toId: 'c', type: 'FS'},
+              ...odd.map((id, i) => ({id, fromId: 'b', toId: 'c', type: ['SS', 'FF', 'FS'][i]}))
+          ]}});
+    const keys = () => [...gantt.dependencyLayer.vdom.html.matchAll(/data-dependency-hit="([^"]+)"/g)].map(([, key]) => key);
+
+    try {
+        expect(gantt.dependencyLayer.arrows).toHaveLength(4);
+        expect(keys()).toHaveLength(4);
+        for (const id of odd) {
+            const key = keys().find(key => DependencyLayer.parseTypedKey(key) === id);
+            // Nothing the HTML parser would rewrite is left in the attribute
+            expect(key).not.toMatch(/[\r\0]/);
+            gantt.onDependencyClick({path: [{cls: ['neo-gantt-dependency-hit'], data: {dependencyHit: key}}, root(gantt)]});
+            expect(gantt.selectedDependencyIds).toEqual([id]);
+            gantt.onSchedulerKeyDown({key: 'Delete', path: [{tagName: 'div'}, root(gantt)]});
+            expect(gantt.dependencyStore.get(id)).toBeFalsy()
+        }
+        expect(gantt.dependencyStore.get('plain')).toBeTruthy()
     } finally {
         const {store, dependencyStore, timeAxis} = gantt;
         gantt.destroy();

@@ -239,21 +239,23 @@ test('Escape and a click beside the links clear the selection, and Delete then r
 test.describe('on a touch screen, without hover', () => {
     test.use({hasTouch: true, isMobile: true});
 
-    test('every finish dot a link leaves or reaches takes the pointer at 40 and 20 px rows, and a tap on a link selects it', async ({page}) => {
+    test('every finish dot on screen takes the pointer at 40 and 20 px rows, and a tap on a link selects it', async ({page}) => {
         await page.setViewportSize({width: 1280, height: 800});
         await openPlan(page);
         expect(await page.evaluate(() => matchMedia('(hover: none)').matches)).toBe(true);
 
-        // The finish dots of the tasks whose finish a link starts or ends at, as the dot under its own centre
+        // Every bar's finish dot inside the chart body, above its scrollbar, linked or crossed by a link or neither, as
+        // the element under the dot's centre
         const dots = () => page.evaluate(() => {
-            const ids = new Set([...document.querySelectorAll('.neo-gantt-dependency-arrow')].flatMap(({dataset: {fromId, toId, type}}) =>
-                [...(type === 'FS' || type === 'FF' ? [fromId] : []), ...(type === 'FF' || type === 'SF' ? [toId] : [])]));
-            return [...ids].map(id => {
-                const dot = document.querySelector(`.neo-timeline-bar[data-event-id="${id}"] > .neo-gantt-link-terminal`)?.getBoundingClientRect();
-                if (!dot || dot.right > innerWidth || dot.bottom > innerHeight) return [id, 'off screen'];
+            const body   = document.querySelector('.neo-grid-body:has(> .neo-gantt-dependency-layer)').getBoundingClientRect(),
+                  bottom = Math.min(body.bottom, document.querySelector('.neo-grid-horizontal-scrollbar')?.getBoundingClientRect().top ?? Infinity);
+            return [...document.querySelectorAll('.neo-timeline-bar > .neo-gantt-link-terminal')].map(terminal => {
+                const dot = terminal.getBoundingClientRect(),
+                      id  = terminal.parentElement.dataset.eventId;
+                if (dot.left < body.left || dot.top < body.top || dot.right > body.right || dot.bottom > bottom) return [id, 'outside'];
                 const node = document.elementFromPoint(dot.x + dot.width / 2, dot.y + dot.height / 2);
-                return [id, node?.closest('.neo-gantt-link-terminal') ? 'dot' : node?.closest('.neo-gantt-dependency-hit') ? 'link' : 'other']
-            }).filter(([, at]) => at !== 'off screen')
+                return [id, node?.closest('.neo-gantt-link-terminal') === terminal ? 'dot' : node?.closest('.neo-gantt-dependency-hit') ? 'link' : 'other']
+            }).filter(([, at]) => at !== 'outside')
         });
 
         let found = await dots();

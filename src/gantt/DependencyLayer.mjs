@@ -10,9 +10,11 @@ import {isDescriptor}  from '../core/ConfigSymbols.mjs';
 const ARROW_STUB_PX = 12,
       LAG_GAP_PX    = 4,
       LAG_STACK_PX  = 12,
-      // A bar's finish terminal takes the pointer up to 20 px beyond the finish and 11 px above and below its centre.
-      // Grown by half the 8 px hit band, the box no hit path may enter
-      TERMINAL_BOX = {after: 24, before: 4, half: 15};
+      // A bar's finish terminal takes the pointer from its finish to 20 px beyond and 11 px above and below its centre;
+      // its dot, hovered (scaled 1.3), spans 1.5 px before the finish to 11.5 px beyond and 6.5 px above and below.
+      // No hit path's centre line enters this box, so the 8 px band never reaches the dot and at most overlaps the
+      // outer edge of its pointer area, while a link squeezed beside a dot keeps a stretch of band
+      TERMINAL_BOX = {after: 20, before: 6, half: 11};
 
 /**
  * @summary Single SVG dependency-arrow overlay (`Neo.gantt.DependencyLayer`) for `Neo.gantt.Container`.
@@ -71,6 +73,14 @@ class DependencyLayer extends Component {
          * @reactive
          */
         bufferPx_: 400,
+        /**
+         * The chart's {@link Neo.gantt.Container#dependencyCreation}: the tasks it lets start a link have a finish
+         * terminal, which the links' hit paths leave to them.
+         * @member {Boolean|Function} dependencyCreation_=false
+         * @protected
+         * @reactive
+         */
+        dependencyCreation_: false,
         /**
          * Store of {@link Neo.gantt.DependencyModel} edges (`fromId` → `toId`).
          * @member {Neo.gantt.DependencyStore|Object|null} dependencyStore_=null
@@ -280,6 +290,16 @@ class DependencyLayer extends Component {
      * @protected
      */
     afterSetBufferPx(value, oldValue) {
+        this.onInputChange(oldValue)
+    }
+
+    /**
+     * @summary Re-projects the hit paths around the finish terminals the new setting draws.
+     * @param {Boolean|Function} value    Whether, or for which tasks, the chart offers link creation
+     * @param {Boolean|Function} oldValue The previous setting
+     * @protected
+     */
+    afterSetDependencyCreation(value, oldValue) {
         this.onInputChange(oldValue)
     }
 
@@ -651,6 +671,7 @@ class DependencyLayer extends Component {
             minPx      = Math.max(0, axisScroll - (me.bufferPx || 0)),
             maxPx      = Math.min(totalWidth, axisScroll + Math.max(1, me.viewportWidth || 1200) + (me.bufferPx || 0)),
             indexById  = new Map(),
+            idByIndex  = [],
             paths      = [];
 
         const startArrivals = new Set();
@@ -665,10 +686,31 @@ class DependencyLayer extends Component {
             for (let i = 0; i < rows.length; i++) {
                 let row = rows[i];
                 if (row) {
-                    indexById.set(String(me.constructor.projectedTaskId(taskStore, row, i, plainIds)), i)
+                    let id = String(me.constructor.projectedTaskId(taskStore, row, i, plainIds));
+                    indexById.set(id, i);
+                    idByIndex[i] = id
                 }
             }
         }
+
+        let half      = me.constructor.milestoneHalfSize(rowHeight),
+            allowed   = me.dependencyCreation,
+            terminals = new Map(),
+            // The finish terminal of the task in a row, as `[x, y]`, or null where the chart draws none: the rule of
+            // `Neo.gantt.Container#canLinkTasks` for a link's start
+            terminalAt = index => {
+                if (!terminals.has(index)) {
+                    let task = taskStore.getAt(index),
+                        end  = task?.[me.endDateField],
+                        has  = task && end && (allowed === true || typeof allowed === 'function' && allowed(task, null));
+
+                    terminals.set(index, has ? [
+                        axis.dateToOffset(me.drawnSpans?.get(idByIndex[index])?.[1] ?? end) + (task.milestone ? half : 0),
+                        index * rowHeight + rowHeight / 2
+                    ] : null)
+                }
+                return terminals.get(index)
+            };
 
         for (let i = 0; i < depCount; i++) {
             let edge = depStore.getAt(i);
@@ -699,7 +741,6 @@ class DependencyLayer extends Component {
             let type          = String(edge.type || 'FS').toUpperCase(),
                 fromSpan      = me.drawnSpans?.get(fromId),
                 toSpan        = me.drawnSpans?.get(toId),
-                half          = me.constructor.milestoneHalfSize(rowHeight),
                 fromMilestone = Boolean(fromTask?.milestone),
                 toMilestone   = Boolean(toTask?.milestone),
                 x1            = (type === 'SS' || type === 'SF')
@@ -733,18 +774,20 @@ class DependencyLayer extends Component {
                 titles = {from: fromTask[me.titleField] ?? fromId, to: toTask[me.titleField] ?? toId},
                 // One pass, so a title reading `{to}` stays as written
                 name   = String(me.labels?.dependencyLink ?? '').replace(/\{(from|to)\}/g, (match, end) => String(titles[end])),
-                // The finish terminals of both tasks, at their row centres
-                finish = (span, end, milestone) => axis.dateToOffset(span?.[1] ?? end) + (milestone ? half : 0);
+                // A route stays within the rows of its tasks: the finish terminals there are the ones it can cross
+                rowsOf = [];
+
+            for (let row = Math.min(fromIndex, toIndex); row <= Math.max(fromIndex, toIndex); row++) {
+                let terminal = terminalAt(row);
+                if (terminal) rowsOf.push(terminal)
+            }
 
             paths.push({
                 entry, fromMilestone, hitKey: DependencyLayer.typedKey(id), key: String(id), fromId, toId,
                 lag      : me.formatLag(edge.lag, edge.lagUnit), name, type, x1, x2,
-                terminals: [
-                    [finish(fromSpan, fromEnd, fromMilestone), fromIndex * rowHeight + rowHeight / 2],
-                    [finish(toSpan,   toEnd,   toMilestone),   toIndex   * rowHeight + rowHeight / 2]
-                ],
-                y1: fromIndex * rowHeight + rowHeight / 2,
-                y2: toIndex   * rowHeight + rowHeight / 2
+                terminals: rowsOf,
+                y1       : fromIndex * rowHeight + rowHeight / 2,
+                y2       : toIndex   * rowHeight + rowHeight / 2
             })
         }
 
@@ -838,13 +881,28 @@ class DependencyLayer extends Component {
 
     /**
      * @summary A key with its type, so the link keyed `7` and the one keyed `'7'` stay apart once written to the DOM.
-     * The key is URI-encoded: HTML parsing would turn a `\r` in it into `\n`.
+     * HTML parsing turns a `\r` in an attribute into `\n` and a NUL into U+FFFD, so those, and `%` itself, are written
+     * as `%XX`; every other character, a lone surrogate included, stays as it is. {@link #parseTypedKey} reverses it.
      * @param {String|Number} id A dependency key
-     * @returns {String} For example `number:7` or `string:two%0Dparts`
+     * @returns {String} For example `number:7` or `string:two%0dparts`
      * @protected
      */
     static typedKey(id) {
-        return `${typeof id}:${encodeURIComponent(id)}`
+        return `${typeof id}:${String(id).replace(/[%\r\0]/g, char => '%' + char.charCodeAt(0).toString(16).padStart(2, '0'))}`
+    }
+
+    /**
+     * @summary Reads a key written by {@link #typedKey}.
+     * @param {String} token For example `number:7`
+     * @returns {String|Number|undefined} The key, `undefined` for a malformed token
+     * @protected
+     */
+    static parseTypedKey(token) {
+        let [, type, key] = String(token ?? '').match(/^(\w+):(.*)$/s) || [];
+
+        if (key === undefined) return undefined;
+        key = key.replace(/%([0-9a-f]{2})/g, (match, code) => String.fromCharCode(parseInt(code, 16)));
+        return type === 'number' ? Number(key) : key
     }
 
     /**

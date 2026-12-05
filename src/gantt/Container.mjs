@@ -38,6 +38,7 @@ class Container extends SchedulerContainer {
         appName              : {layer: 'appName'},
         barMarginPct         : {layer: 'barMarginPct'},
         bufferPx             : {layer: 'bufferPx'},
+        dependencyCreation   : {layer: 'dependencyCreation'},
         dependencyStore      : {layer: 'dependencyStore'},
         endDateField         : {layer: 'endDateField'},
         labels               : {layer: 'labels'},
@@ -399,6 +400,7 @@ class Container extends SchedulerContainer {
             if (value && !this.eventDragZone) this.ensureEventDragZone();
             this.timelineColumn?.refreshMountedRows()
         }
+        this.relayTimelineConfig('dependencyCreation', value, oldValue)
     }
 
     /**
@@ -1417,9 +1419,9 @@ class Container extends SchedulerContainer {
      */
     onDependencyClick(data={}) {
         let hit = (data.path || []).find(node => node.cls?.includes('neo-gantt-dependency-hit')),
-            // The hit path writes its key URI-encoded, with the key's type (`number:7`), so the store finds the clicked record
-            [, type, key] = String(hit?.data?.dependencyHit ?? '').match(/^(\w+):(.*)$/s) || [],
-            ids           = key === undefined ? [] : [type === 'number' ? Number(key) : decodeURIComponent(key)];
+            // The hit path writes its key with the key's type (`number:7`), so the store finds the clicked record
+            key = DependencyLayer.parseTypedKey(hit?.data?.dependencyHit),
+            ids = key === undefined ? [] : [key];
 
         if (!Neo.isEqual(this.selectedDependencyIds, ids)) this.selectedDependencyIds = ids
     }
