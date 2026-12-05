@@ -738,13 +738,13 @@ class DependencyLayer extends Component {
 
             paths.push({
                 entry, fromMilestone, hitKey: DependencyLayer.typedKey(id), key: String(id), fromId, toId,
-                lag: me.formatLag(edge.lag, edge.lagUnit), name, type, x1, x2,
+                lag      : me.formatLag(edge.lag, edge.lagUnit), name, type, x1, x2,
                 terminals: [
                     [finish(fromSpan, fromEnd, fromMilestone), fromIndex * rowHeight + rowHeight / 2],
                     [finish(toSpan,   toEnd,   toMilestone),   toIndex   * rowHeight + rowHeight / 2]
                 ],
-                y1 : fromIndex * rowHeight + rowHeight / 2,
-                y2 : toIndex   * rowHeight + rowHeight / 2
+                y1: fromIndex * rowHeight + rowHeight / 2,
+                y2: toIndex   * rowHeight + rowHeight / 2
             })
         }
 

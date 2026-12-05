@@ -271,7 +271,7 @@ test.describe('on a touch screen, without hover', () => {
         expect(found.filter(([, at]) => at !== 'dot')).toEqual([]);
 
         // Away from the dots a tap on a link selects it
-        const hit = page.locator('[data-dependency-hit="string:submit-golive"]'),
+        const hit    = page.locator('[data-dependency-hit="string:submit-golive"]'),
               {x, y} = await hit.evaluate(path => {
                   const point = path.getPointAtLength(path.getTotalLength() / 2).matrixTransform(path.getScreenCTM());
                   return {x: point.x, y: point.y}

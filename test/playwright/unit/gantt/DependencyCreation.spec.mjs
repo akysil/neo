@@ -357,7 +357,7 @@ test('Delete removes exactly the clicked link when the HTML parser would merge t
 });
 
 test('a selected key that comes to name another link, in a replaced record or a swapped store, deletes nothing', () => {
-    const gantt = chart(['a', 'b', 'c'], [0, 6], false, {dependencyStore: {data: [{id: 'shared', fromId: 'a', toId: 'b', type: 'FS'}]}});
+    const gantt  = chart(['a', 'b', 'c'], [0, 6], false, {dependencyStore: {data: [{id: 'shared', fromId: 'a', toId: 'b', type: 'FS'}]}});
     const select = () => gantt.onDependencyClick({path: [{cls: ['neo-gantt-dependency-hit'], data: {dependencyHit: 'string:shared'}}, root(gantt)]}),
           del    = () => gantt.onSchedulerKeyDown({key: 'Delete', path: [{tagName: 'div'}, root(gantt)]}),
           link   = () => gantt.dependencyStore.get('shared');
