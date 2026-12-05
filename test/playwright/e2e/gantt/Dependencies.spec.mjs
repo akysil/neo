@@ -236,23 +236,50 @@ test('Escape and a click beside the links clear the selection, and Delete then r
     expect(await links(page)).toEqual(SEED)
 });
 
-test('with no bar hovered, as on a device without hover, a finish dot still takes the pointer from the link leaving it', async ({page}) => {
-    await openPlan(page);
-    await page.mouse.move(0, 0);
-    // submit's link to go-live leaves through submit's finish dot; nothing hides the link's band from the pointer here
-    const port   = await bar(page, 'submit').locator('.neo-gantt-link-terminal').boundingBox(),
-          target = await page.evaluate(({x, y}) => {
-              const node = document.elementFromPoint(x, y);
-              return {terminal: Boolean(node.closest('.neo-gantt-link-terminal')), hit: Boolean(node.closest('.neo-gantt-dependency-hit'))}
-          }, {x: port.x + port.width / 2, y: port.y + port.height / 2});
+test.describe('on a touch screen, without hover', () => {
+    test.use({hasTouch: true, isMobile: true});
 
-    expect(target).toEqual({terminal: true, hit: false});
-    // Further along, the same link's band takes the pointer
-    const band = await page.locator('[data-dependency-hit="string:submit-golive"]').evaluate(path => {
-        const point = path.getPointAtLength(path.getTotalLength() / 2).matrixTransform(path.getScreenCTM());
-        return document.elementFromPoint(point.x, point.y) === path
-    });
-    expect(band).toBe(true)
+    test('every finish dot a link leaves or reaches takes the pointer at 40 and 20 px rows, and a tap on a link selects it', async ({page}) => {
+        await page.setViewportSize({width: 1280, height: 800});
+        await openPlan(page);
+        expect(await page.evaluate(() => matchMedia('(hover: none)').matches)).toBe(true);
+
+        // The finish dots of the tasks whose finish a link starts or ends at, as the dot under its own centre
+        const dots = () => page.evaluate(() => {
+            const ids = new Set([...document.querySelectorAll('.neo-gantt-dependency-arrow')].flatMap(({dataset: {fromId, toId, type}}) =>
+                [...(type === 'FS' || type === 'FF' ? [fromId] : []), ...(type === 'FF' || type === 'SF' ? [toId] : [])]));
+            return [...ids].map(id => {
+                const dot = document.querySelector(`.neo-timeline-bar[data-event-id="${id}"] > .neo-gantt-link-terminal`)?.getBoundingClientRect();
+                if (!dot || dot.right > innerWidth || dot.bottom > innerHeight) return [id, 'off screen'];
+                const node = document.elementFromPoint(dot.x + dot.width / 2, dot.y + dot.height / 2);
+                return [id, node?.closest('.neo-gantt-link-terminal') ? 'dot' : node?.closest('.neo-gantt-dependency-hit') ? 'link' : 'other']
+            }).filter(([, at]) => at !== 'off screen')
+        });
+
+        let found = await dots();
+        expect(found.length).toBeGreaterThan(2);
+        expect(found.filter(([, at]) => at !== 'dot')).toEqual([]);
+
+        // Compact rows bring the turns of the links up against the dots
+        await expect.poll(() => page.workers().some(worker => worker.url().includes('worker/App'))).toBe(true);
+        await page.workers().find(worker => worker.url().includes('worker/App')).evaluate(() => {
+            [...globalThis.Neo.manager.Instance.items.values()].find(item => item.ntype === 'gantt').rowHeight = 20
+        });
+        await expect.poll(() => bar(page, 'submit').evaluate(node => node.closest('.neo-grid-row').getBoundingClientRect().height)).toBe(20);
+        found = await dots();
+        expect(found.length).toBeGreaterThan(2);
+        expect(found.filter(([, at]) => at !== 'dot')).toEqual([]);
+
+        // Away from the dots a tap on a link selects it
+        const hit = page.locator('[data-dependency-hit="string:submit-golive"]'),
+              {x, y} = await hit.evaluate(path => {
+                  const point = path.getPointAtLength(path.getTotalLength() / 2).matrixTransform(path.getScreenCTM());
+                  return {x: point.x, y: point.y}
+              });
+        expect(await page.evaluate(({x, y}) => document.elementFromPoint(x, y)?.dataset.dependencyHit, {x, y})).toBe('string:submit-golive');
+        await page.touchscreen.tap(x, y);
+        await expect(page.locator('[data-dependency-id="submit-golive"]')).toHaveAttribute('data-selected', 'true')
+    })
 });
 
 test('a keyboard user links two tasks with L on each, and Reset restores the starting plan', async ({page}) => {

@@ -10,9 +10,9 @@ import {isDescriptor}  from '../core/ConfigSymbols.mjs';
 const ARROW_STUB_PX = 12,
       LAG_GAP_PX    = 4,
       LAG_STACK_PX  = 12,
-      // A bar's finish terminal takes the pointer up to 20 px beyond the finish and 11 px above and below its centre:
-      // a hit path leaves this much of its route free where it leaves or reaches a finish
-      TERMINAL_CLEAR_PX = 28;
+      // A bar's finish terminal takes the pointer up to 20 px beyond the finish and 11 px above and below its centre.
+      // Grown by half the 8 px hit band, the box no hit path may enter
+      TERMINAL_BOX = {after: 24, before: 4, half: 15};
 
 /**
  * @summary Single SVG dependency-arrow overlay (`Neo.gantt.DependencyLayer`) for `Neo.gantt.Container`.
@@ -729,14 +729,20 @@ class DependencyLayer extends Component {
                 }
             }
 
-            let id   = edge.id ?? `${fromId}-${toId}-${i}`,
-                name = String(me.labels?.dependencyLink ?? '')
-                    .replace('{from}', () => String(fromTask[me.titleField] ?? fromId))
-                    .replace('{to}',   () => String(toTask[me.titleField]   ?? toId));
+            let id     = edge.id ?? `${fromId}-${toId}-${i}`,
+                titles = {from: fromTask[me.titleField] ?? fromId, to: toTask[me.titleField] ?? toId},
+                // One pass, so a title reading `{to}` stays as written
+                name   = String(me.labels?.dependencyLink ?? '').replace(/\{(from|to)\}/g, (match, end) => String(titles[end])),
+                // The finish terminals of both tasks, at their row centres
+                finish = (span, end, milestone) => axis.dateToOffset(span?.[1] ?? end) + (milestone ? half : 0);
 
             paths.push({
                 entry, fromMilestone, hitKey: DependencyLayer.typedKey(id), key: String(id), fromId, toId,
                 lag: me.formatLag(edge.lag, edge.lagUnit), name, type, x1, x2,
+                terminals: [
+                    [finish(fromSpan, fromEnd, fromMilestone), fromIndex * rowHeight + rowHeight / 2],
+                    [finish(toSpan,   toEnd,   toMilestone),   toIndex   * rowHeight + rowHeight / 2]
+                ],
                 y1 : fromIndex * rowHeight + rowHeight / 2,
                 y2 : toIndex   * rowHeight + rowHeight / 2
             })
@@ -776,17 +782,19 @@ class DependencyLayer extends Component {
     }
 
     /**
-     * @summary Shortens a route by `length` pixels along its course, at its start or its end, as straight runs.
-     * A rounded corner becomes the two runs through its control point, at most a pixel off the curve.
-     * @param {String}  d             An `M`, `L` and `Q` path from {@link #buildPathD}
-     * @param {Number}  length        The pixels to leave out
-     * @param {Boolean} [atEnd=false] Shorten the end instead of the start
-     * @returns {String|null} The shorter path, or `null` when the route is not longer than `length`
+     * @summary Leaves the parts of a route inside the given boxes out, as straight runs. A rounded corner becomes the
+     * two runs through its control point, at most a pixel off the curve.
+     * @param {String}   d     An `M`, `L` and `Q` path from {@link #buildPathD}
+     * @param {Object[]} boxes Boxes as `{x0, y0, x1, y1}`
+     * @returns {String|null} The remaining runs, one subpath per stretch, or `null` when the boxes cover the route
      * @protected
      */
-    static trimPathD(d, length, atEnd=false) {
+    static clipPathD(d, boxes) {
         let tokens = d.trim().split(/\s+/),
             points = [],
+            parts  = [],
+            round  = value => Math.round(value * 100) / 100,
+            last   = null,
             i      = 0;
 
         while (i < tokens.length) {
@@ -795,36 +803,48 @@ class DependencyLayer extends Component {
             i += 1 + count * 2
         }
 
-        if (atEnd) points.reverse();
+        for (let n = 1; n < points.length; n++) {
+            let [ax, ay] = points[n - 1],
+                [bx, by] = points[n],
+                dx       = bx - ax,
+                dy       = by - ay,
+                // The stretch of this run inside each box, as fractions of the run (Liang-Barsky)
+                inside   = boxes.map(({x0, y0, x1, y1}) => {
+                    let t0 = 0, t1 = 1;
+                    for (let [p, q] of [[-dx, ax - x0], [dx, x1 - ax], [-dy, ay - y0], [dy, y1 - ay]]) {
+                        if (p === 0) { if (q < 0) return null; continue }
+                        if (p < 0) t0 = Math.max(t0, q / p);
+                        else       t1 = Math.min(t1, q / p)
+                    }
+                    return t0 < t1 ? [t0, t1] : null
+                }).filter(Boolean).sort((a, b) => a[0] - b[0]),
+                from     = 0;
 
-        for (let left = length, n = 1; n < points.length; n++) {
-            let [x0, y0] = points[n - 1],
-                [x1, y1] = points[n],
-                run      = Math.hypot(x1 - x0, y1 - y0);
+            for (let [t0, t1] of [...inside, [1, 1]]) {
+                if (t0 > from) {
+                    let start = [round(ax + dx * from), round(ay + dy * from)],
+                        end   = [round(ax + dx * t0),   round(ay + dy * t0)];
 
-            if (run > left) {
-                let t     = left / run,
-                    start = [Math.round((x0 + (x1 - x0) * t) * 100) / 100, Math.round((y0 + (y1 - y0) * t) * 100) / 100],
-                    rest  = [start, ...points.slice(n)];
-
-                if (atEnd) rest.reverse();
-                return rest.map(([x, y], index) => `${index ? 'L' : 'M'} ${x} ${y}`).join(' ')
+                    if (!last || last[0] !== start[0] || last[1] !== start[1]) parts.push(`M ${start[0]} ${start[1]}`);
+                    parts.push(`L ${end[0]} ${end[1]}`);
+                    last = end
+                }
+                from = Math.max(from, t1)
             }
-
-            left -= run
         }
 
-        return null
+        return parts.length ? parts.join(' ') : null
     }
 
     /**
      * @summary A key with its type, so the link keyed `7` and the one keyed `'7'` stay apart once written to the DOM.
+     * The key is URI-encoded: HTML parsing would turn a `\r` in it into `\n`.
      * @param {String|Number} id A dependency key
-     * @returns {String} For example `number:7` or `string:7`
+     * @returns {String} For example `number:7` or `string:two%0Dparts`
      * @protected
      */
     static typedKey(id) {
-        return `${typeof id}:${id}`
+        return `${typeof id}:${encodeURIComponent(id)}`
     }
 
     /**
@@ -853,12 +873,12 @@ class DependencyLayer extends Component {
             round             = value => Math.round(value * 100) / 100,
             // Labels of links arriving at the same point, counted to stack them instead of drawing one over another
             lagAnchors        = new Map(),
-            paths             = me.#routes.map(({entry, fromMilestone, hitKey, key, fromId, lag, name, toId, type, x1, y1, x2, y2, startOffsetY}) => {
+            paths             = me.#routes.map(({entry, fromMilestone, hitKey, key, fromId, lag, name, terminals, toId, type, x1, y1, x2, y2, startOffsetY}) => {
                 let highlighted = me.#highlightedDependencySet.has(key),
                     selected    = me.#selectedDependencySet.has(hitKey),
                     cls         = ['neo-gantt-dependency-arrow', `neo-type-${type.toLowerCase()}`],
                     d           = me.buildPathD(x1, y1 - me.#pageOffset, x2, y2 - me.#pageOffset, type, fromMilestone, startOffsetY, entry),
-                    hitD        = d,
+                    hitD,
                     lagLabel    = null;
 
                 if (lag) {
@@ -882,9 +902,12 @@ class DependencyLayer extends Component {
                     if (below) lagLabel.below = true
                 }
 
-                // The hit path leaves a finish's terminal to its bar, where the route leaves or reaches it
-                if (type === 'FS' || type === 'FF') hitD = DependencyLayer.trimPathD(hitD, TERMINAL_CLEAR_PX)       ?? hitD;
-                if (type === 'FF' || type === 'SF') hitD = DependencyLayer.trimPathD(hitD, TERMINAL_CLEAR_PX, true) ?? hitD;
+                // The hit path leaves both tasks' finish terminals to their bars. A route that runs only through them
+                // has no hit path
+                hitD = DependencyLayer.clipPathD(d, terminals.map(([x, y]) => ({
+                    x0: x - TERMINAL_BOX.before, x1: x + TERMINAL_BOX.after,
+                    y0: y - me.#pageOffset - TERMINAL_BOX.half, y1: y - me.#pageOffset + TERMINAL_BOX.half
+                })));
 
                 if (highlighted) cls.push('neo-gantt-dependency-arrow-highlighted');
 
@@ -905,9 +928,9 @@ class DependencyLayer extends Component {
             // The transparent hit path below each arrow takes the pointer; the arrow itself does not. Only the arrow
             // carries `data-dependency-id`, so that attribute still finds one node per link. The hit path names its
             // link by typed key, which keeps a link keyed `7` apart from one keyed `'7'`
-            pathHtml             = paths.map(p =>
-                `<path id="${esc(p.id)}__hit" class="neo-gantt-dependency-hit${p.data.selected ? ' neo-selected' : ''}" d="${esc(p.hit.d)}"` +
-                ` role="img" aria-label="${esc(p.hit.name)}" data-dependency-hit="${esc(p.hit.key)}"></path>` +
+            pathHtml             = paths.map(p => (p.hit.d === null ? '' :
+                `<path id="${escCompId}__hit__${esc(p.hit.key)}" class="neo-gantt-dependency-hit${p.data.selected ? ' neo-selected' : ''}" d="${esc(p.hit.d)}"` +
+                ` role="img" aria-label="${esc(p.hit.name)}" data-dependency-hit="${esc(p.hit.key)}"></path>`) +
                 `<path id="${esc(p.id)}" class="${esc(p.cls.join(' '))}" d="${esc(p.d)}" marker-end="${esc(p['marker-end'])}"` +
                 ` data-dependency-id="${esc(p.data.dependencyId)}" data-from-id="${esc(p.data.fromId)}"` +
                 ` data-to-id="${esc(p.data.toId)}" data-type="${esc(p.data.type)}"` +

@@ -334,3 +334,55 @@ test('Delete removes exactly the clicked link when one is keyed 7 and another "7
         for (const owned of [store, dependencyStore, timeAxis]) if (!owned.isDestroyed) owned.destroy()
     }
 });
+
+test('Delete removes exactly the clicked link when the HTML parser would merge their keys, "two\\rparts" and "two\\nparts"', () => {
+    const gantt = chart(['a', 'b', 'c'], [0, 6], false, {dependencyStore: {data: [
+        {id: 'two\rparts', fromId: 'a', toId: 'c', type: 'FS'}, {id: 'two\nparts', fromId: 'b', toId: 'c', type: 'SS'}
+    ]}});
+    // An HTML parser turns `\r\n` and `\r` in an attribute into `\n`
+    const keys = [...gantt.dependencyLayer.vdom.html.matchAll(/data-dependency-hit="([^"]+)"/g)].map(([, key]) => key.replace(/\r\n?/g, '\n'));
+
+    try {
+        expect(new Set(keys).size).toBe(2);
+        gantt.onDependencyClick({path: [{cls: ['neo-gantt-dependency-hit'], data: {dependencyHit: keys[0]}}, root(gantt)]});
+        expect(gantt.selectedDependencyIds).toEqual(['two\rparts']);
+        gantt.onSchedulerKeyDown({key: 'Delete', path: [{tagName: 'div'}, root(gantt)]});
+        expect(gantt.dependencyStore.get('two\rparts')).toBeFalsy();
+        expect(gantt.dependencyStore.get('two\nparts')).toBeTruthy()
+    } finally {
+        const {store, dependencyStore, timeAxis} = gantt;
+        gantt.destroy();
+        for (const owned of [store, dependencyStore, timeAxis]) if (!owned.isDestroyed) owned.destroy()
+    }
+});
+
+test('a selected key that comes to name another link, in a replaced record or a swapped store, deletes nothing', () => {
+    const gantt = chart(['a', 'b', 'c'], [0, 6], false, {dependencyStore: {data: [{id: 'shared', fromId: 'a', toId: 'b', type: 'FS'}]}});
+    const select = () => gantt.onDependencyClick({path: [{cls: ['neo-gantt-dependency-hit'], data: {dependencyHit: 'string:shared'}}, root(gantt)]}),
+          del    = () => gantt.onSchedulerKeyDown({key: 'Delete', path: [{tagName: 'div'}, root(gantt)]}),
+          link   = () => gantt.dependencyStore.get('shared');
+    let first;
+
+    try {
+        // The record behind the selected key is replaced in the same store
+        select();
+        gantt.dependencyStore.remove(link());
+        gantt.dependencyStore.add({id: 'shared', fromId: 'b', toId: 'c', type: 'FS'});
+        expect(gantt.selectedDependencyIds).toEqual([]);
+        del();
+        expect(link().fromId).toBe('b');
+
+        // The chart's store is swapped for one with another link under the selected key
+        select();
+        expect(gantt.selectedDependencyIds).toEqual(['shared']);
+        first = gantt.dependencyStore;
+        gantt.dependencyStore = Neo.create(DependencyStore, {data: [{id: 'shared', fromId: 'a', toId: 'c', type: 'FS'}]});
+        expect(gantt.selectedDependencyIds).toEqual([]);
+        del();
+        expect(link().toId).toBe('c')
+    } finally {
+        const {store, dependencyStore, timeAxis} = gantt;
+        gantt.destroy();
+        for (const owned of [store, dependencyStore, timeAxis, first]) if (owned && !owned.isDestroyed) owned.destroy()
+    }
+});

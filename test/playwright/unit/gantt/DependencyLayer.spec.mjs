@@ -316,17 +316,19 @@ test('each link lies on a transparent hit path, and its selection survives a re-
     const axis  = Neo.create(TimeAxis, {start: date(0), end: date(4000), pxPerMinute: 1});
     const layer = Neo.create(DependencyLayer, {appName, taskStore: store, dependencyStore: links, timeAxis: axis,
         bufferPx: 0, viewportWidth: 400});
-    const hits = () => [...layer.vdom.html.matchAll(/<path id="[^"]+__hit" class="([^"]+)" d="([^"]+)" role="img" aria-label="([^"]+)" data-dependency-hit="([^"]+)">/g)]
+    const hits = () => [...layer.vdom.html.matchAll(/<path id="[^"]+__hit__[^"]+" class="([^"]+)" d="([^"]+)" role="img" aria-label="([^"]+)" data-dependency-hit="([^"]+)">/g)]
         .map(([, cls, d, name, id]) => ({cls, d, id, name}));
 
     try {
         const arrows = layer.project();
         // Each hit path follows its arrow, less the stretch at the source's finish, where the bar's terminal stands
-        expect(hits()).toEqual(arrows.map(({d, data}) => ({cls: 'neo-gantt-dependency-hit', d: DependencyLayer.trimPathD(d, 28),
+        expect(hits().map(({cls, id, name}) => ({cls, id, name}))).toEqual(arrows.map(({data}) => ({cls: 'neo-gantt-dependency-hit',
             id: `string:${data.dependencyId}`, name: `Link from ${data.fromId} to ${data.toId}`})));
-        // a's arrow runs 20 px from its finish, then down: its hit path starts 8 px into the drop
+        // a's arrow runs 20 px from its finish (x 20, y 24), then down: its hit path starts 15 px below the finish
         expect(arrows[0].d).toBe('M 20 24 L 40 24 L 40 72 L 60 72');
-        expect(hits()[0].d).toBe('M 40 32 L 40 72 L 60 72');
+        expect(hits()[0].d).toBe('M 40 39 L 40 72 L 60 72');
+        // Each hit path has its own node id
+        expect(layer.vdom.html).toContain(`id="${layer.id}__hit__string:ab"`);
 
         layer.selectedDependencyIds = ['bc'];
         expect(layer.arrows.map(({data}) => data.selected)).toEqual([undefined, 'true']);
@@ -399,9 +401,59 @@ test('a lag label stands beside the last run of a link that drops onto or rises 
     }
 });
 
-test('trimPathD shortens a route along its course, through a rounded corner, at its start or its end', () => {
-    expect(DependencyLayer.trimPathD('M 0 0 L 10 0 L 10 40', 28)).toBe('M 10 18 L 10 40');
-    expect(DependencyLayer.trimPathD('M 0 0 L 10 0 L 10 40', 28, true)).toBe('M 0 0 L 10 0 L 10 12');
-    expect(DependencyLayer.trimPathD('M 0 0 L 6 0 Q 10 0 10 4 L 10 30', 12)).toBe('M 10 2 L 10 4 L 10 30');
-    expect(DependencyLayer.trimPathD('M 0 0 L 20 0', 28)).toBeNull()
+test('clipPathD leaves out the stretches of a route inside its boxes, through a rounded corner, at either end or between', () => {
+    const box = (x0, y0, x1, y1) => ({x0, y0, x1, y1});
+    expect(DependencyLayer.clipPathD('M 0 0 L 10 0 L 10 40', [box(-5, -5, 20, 18)])).toBe('M 10 18 L 10 40');
+    expect(DependencyLayer.clipPathD('M 0 0 L 10 0 L 10 40', [box(5, 30, 15, 50)])).toBe('M 0 0 L 10 0 L 10 30');
+    expect(DependencyLayer.clipPathD('M 0 0 L 6 0 Q 10 0 10 4 L 10 30', [box(-5, -5, 8, 2)])).toBe('M 8 0 L 10 0 L 10 4 L 10 30');
+    // A box in the middle splits the route in two
+    expect(DependencyLayer.clipPathD('M 0 0 L 40 0', [box(10, -5, 20, 5)])).toBe('M 0 0 L 10 0 M 20 0 L 40 0');
+    expect(DependencyLayer.clipPathD('M 0 0 L 20 0', [box(-4, -15, 24, 15)])).toBeNull()
+});
+
+test('no hit path covers a finish terminal, on a compact adjacent route at a 20 px row height either', () => {
+    const day  = 86_400_000,
+          date = x => new Date(epoch + x * day),
+          task = (id, from, to) => ({id, title: id, isLeaf: true, collapsed: false, parentId: null, startDate: date(from), endDate: date(to)});
+    // b starts where a finishes, in the next row; c is far off
+    const store = Neo.create(TaskStore, {data: [task('a', 1, 3), task('b', 3, 5), task('c', 8, 9)]});
+    const links = Neo.create(DependencyStore, {data: [{id: 'ab', fromId: 'a', toId: 'b', type: 'FS'}, {id: 'ac', fromId: 'a', toId: 'c', type: 'FF'}]});
+    const axis  = Neo.create(TimeAxis, {start: date(0), end: date(12), pxPerMinute: 100 / 1440});
+    const layer = Neo.create(DependencyLayer, {appName, taskStore: store, dependencyStore: links, rowHeight: 20,
+        timeAxis: axis, viewportWidth: 1200});
+    // The finish terminals with the hit band's half width around them
+    const boxes = [[300, 10], [500, 30], [900, 50]].map(([x, y]) => ({x0: x - 4, x1: x + 24, y0: y - 15, y1: y + 15}));
+
+    try {
+        const [ab, ac] = layer.project();
+        // The adjacent link runs only through a's terminal: it has no hit path, so the terminal keeps the pointer
+        expect(ab.d.startsWith('M 300 10')).toBe(true);
+        expect(ab.hit.d).toBeNull();
+        expect(layer.vdom.html).not.toContain('data-dependency-hit="string:ab"');
+        // The finish-to-finish link keeps a hit path between the terminals, none of it in their boxes
+        const points = ac.hit.d.match(/-?[\d.]+ -?[\d.]+/g).map(pair => pair.split(' ').map(Number));
+        expect(points.length).toBeGreaterThan(1);
+        for (const [x, y] of points) {
+            expect(boxes.some(({x0, x1, y0, y1}) => x > x0 && x < x1 && y > y0 && y < y1)).toBe(false)
+        }
+    } finally {
+        layer.destroy(); links.destroy(); store.destroy(); axis.destroy()
+    }
+});
+
+test('a task title reading like a placeholder stays as written in the link name', () => {
+    const date  = x => new Date(epoch + x * 60_000);
+    const store = Neo.create(TaskStore, {data: [
+        {id: 'a', title: 'A {to}', isLeaf: true, collapsed: false, parentId: null, startDate: date(10), endDate: date(20)},
+        {id: 'b', title: 'B {from}', isLeaf: true, collapsed: false, parentId: null, startDate: date(60), endDate: date(80)}
+    ]});
+    const links = Neo.create(DependencyStore, {data: [{id: 'ab', fromId: 'a', toId: 'b', type: 'FS'}]});
+    const axis  = Neo.create(TimeAxis, {start: date(0), end: date(400), pxPerMinute: 1});
+    const layer = Neo.create(DependencyLayer, {appName, taskStore: store, dependencyStore: links, timeAxis: axis, viewportWidth: 400});
+
+    try {
+        expect(layer.project()[0].hit.name).toBe('Link from A {to} to B {from}')
+    } finally {
+        layer.destroy(); links.destroy(); store.destroy(); axis.destroy()
+    }
 });

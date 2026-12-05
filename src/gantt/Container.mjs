@@ -193,6 +193,7 @@ class Container extends SchedulerContainer {
          * clears the selection, and Delete or Backspace removes the selected links through {@link #unlinkTasks}.
          * Keys are the dependency store's own, type included: `7` and `'7'` name different links.
          * @member {Array<String|Number>} selectedDependencyIds_=[]
+         * @protected
          * @reactive
          */
         selectedDependencyIds_: [],
@@ -294,6 +295,13 @@ class Container extends SchedulerContainer {
      * @private
      */
     #pendingCleanup = null
+    /**
+     * The link record each selected key named when it was selected: a key that later names another record, in a
+     * replaced store or after a replaced record, no longer selects it.
+     * @member {Map} #selectedRecords
+     * @private
+     */
+    #selectedRecords = new Map()
     /**
      * Ends the subscription to the service's commits, null without a service that offers `onCommit`.
      * @member {Function|null} #serviceCleanup=null
@@ -407,6 +415,7 @@ class Container extends SchedulerContainer {
         if (value) {
             let changed = () => {
                     if (this._movingTask || value.isUpdatingRows) return;
+                    this.pruneDependencySelection();
                     this.#analysis?.invalidateSchedule();
                     if (!(this.schedule?.isPublishing && this.#serviceCleanup)) this.syncDependencyLayer()
                 },
@@ -414,6 +423,7 @@ class Container extends SchedulerContainer {
             value.on(listeners);
             this.#dependencyCleanups.push(() => value.un(listeners))
         }
+        this.pruneDependencySelection();
         this.relayTimelineConfig('dependencyStore', value, oldValue);
         if (oldValue && oldValue !== value && this.#ownedDependencies.has(oldValue)) oldValue.destroy()
     }
@@ -488,12 +498,13 @@ class Container extends SchedulerContainer {
     }
 
     /**
-     * @summary Forwards the selected links to the overlay.
+     * @summary Remembers the records the selected keys name, then forwards the selection to the overlay.
      * @param {Array<String|Number>} value    The keys of the selected links
      * @param {Array<String|Number>} oldValue The keys selected before
      * @protected
      */
     afterSetSelectedDependencyIds(value, oldValue) {
+        this.#selectedRecords = new Map((value || []).map(id => [id, this.dependencyStore?.get(id)]));
         this.relayTimelineConfig('selectedDependencyIds', value, oldValue)
     }
 
@@ -1406,11 +1417,27 @@ class Container extends SchedulerContainer {
      */
     onDependencyClick(data={}) {
         let hit = (data.path || []).find(node => node.cls?.includes('neo-gantt-dependency-hit')),
-            // The hit path writes its key with the key's type (`number:7`), so the store finds the clicked record
+            // The hit path writes its key URI-encoded, with the key's type (`number:7`), so the store finds the clicked record
             [, type, key] = String(hit?.data?.dependencyHit ?? '').match(/^(\w+):(.*)$/s) || [],
-            ids           = key === undefined ? [] : [type === 'number' ? Number(key) : key];
+            ids           = key === undefined ? [] : [type === 'number' ? Number(key) : decodeURIComponent(key)];
 
         if (!Neo.isEqual(this.selectedDependencyIds, ids)) this.selectedDependencyIds = ids
+    }
+
+    /**
+     * @summary Drops the selected keys that no longer name the record they named when selected: the link was
+     * removed, replaced, or the dependency store swapped.
+     * @protected
+     */
+    pruneDependencySelection() {
+        let me       = this,
+            selected = me.selectedDependencyIds || [],
+            kept     = selected.filter(id => {
+                let record = me.dependencyStore?.get(id);
+                return record && record === me.#selectedRecords.get(id)
+            });
+
+        if (kept.length !== selected.length) me.selectedDependencyIds = kept
     }
 
     /**
@@ -1428,6 +1455,8 @@ class Container extends SchedulerContainer {
             if (data.key === 'Escape') {
                 me.selectedDependencyIds = []
             } else if (data.key === 'Delete' || data.key === 'Backspace') {
+                me.pruneDependencySelection();
+                selected = me.selectedDependencyIds;
                 selected.forEach(id => me.unlinkTasks(id));
                 // A link the service has not removed yet stays selected
                 me.selectedDependencyIds = selected.filter(id => me.dependencyStore?.get(id))
